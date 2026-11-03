@@ -138,7 +138,6 @@ export async function uploadFileShared(token, file, onProgress, folderId, signal
 
   const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
   const parts = [];
-  let firstThumb = null;
   let baseLoaded = 0;
 
   for (let i = 0; i < totalParts; i++) {
@@ -184,7 +183,6 @@ export async function uploadFileShared(token, file, onProgress, folderId, signal
     );
 
     parts.push(data);
-    if (i === 0 && data.thumb_file_id) firstThumb = data.thumb_file_id;
     baseLoaded += chunkSize;
 
     onProgress({
@@ -210,13 +208,7 @@ export async function uploadFileShared(token, file, onProgress, folderId, signal
       filename: file.name,
       mime: file.type || "application/octet-stream",
       size: file.size,
-      parts: parts.map(({ index, file_id, message_id, size }) => ({
-        index,
-        file_id,
-        message_id,
-        size,
-      })),
-      thumb_file_id: firstThumb,
+      parts: parts.map(({ receipt }) => ({ receipt })),
       folder_id: folderId,
     },
     signal,

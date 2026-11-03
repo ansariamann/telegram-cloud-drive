@@ -18,7 +18,7 @@ export class DuplicateFileError extends Error {
 // ─── SessionStorage chunk cache ───────────────────────────────────────────────
 
 function chunkCacheKey(file, partIndex) {
-  return `upload_chunk:${file.name}:${file.size}:${file.lastModified}:${partIndex}`;
+  return `upload_chunk:v2:${file.name}:${file.size}:${file.lastModified}:${partIndex}`;
 }
 
 function getCachedChunk(file, partIndex) {
@@ -51,7 +51,7 @@ function clearChunkCache(file, totalParts) {
 }
 
 function finalizeCacheKey(file) {
-  return `upload_finalize:${file.name}:${file.size}:${file.lastModified}`;
+  return `upload_finalize:v2:${file.name}:${file.size}:${file.lastModified}`;
 }
 
 function cacheFinalizeData(file, data) {
@@ -184,15 +184,24 @@ async function finalizeUpload(data, signal) {
   if (!fin.ok) {
     const errText = await fin.text().catch(() => '');
     let isDuplicate = fin.status === 409;
+    let invalidReceipt = false;
     let msg = `Finalize failed: ${fin.status}${errText ? ` — ${errText}` : ''}`;
     try {
       const parsed = JSON.parse(errText);
       if (parsed.error === 'DUPLICATE_FILE') {
         isDuplicate = true;
         msg = parsed.message || `File "${data.filename}" already exists in this folder`;
+      } else if (parsed.error === 'UPLOAD_RECEIPT_INVALID') {
+        invalidReceipt = true;
+        msg = parsed.message || 'Upload receipt is invalid or expired';
       }
     } catch {
       // non-JSON
+    }
+    if (invalidReceipt) {
+      const error = new Error(msg);
+      error.code = 'UPLOAD_RECEIPT_INVALID';
+      throw error;
     }
     if (isDuplicate) throw new DuplicateFileError(msg);
     throw new Error(msg);
@@ -204,10 +213,9 @@ async function finalizeUpload(data, signal) {
 
 // ─── Main upload function ─────────────────────────────────────────────────────
 
-async function uploadFileOnce(file, onProgress, folderId, signal) {
+async function uploadFileOnce(file, onProgress, folderId, signal, retryInvalidReceipt = true) {
   const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
   const parts = [];
-  let firstThumb = null;
 
   // Check if we have cached finalize data
   const cachedFinalize = getCachedFinalizeData(file);
@@ -218,7 +226,8 @@ async function uploadFileOnce(file, onProgress, folderId, signal) {
       clearChunkCache(file, totalParts);
       return result;
     } catch (err) {
-      throw err;
+      if (err?.code !== 'UPLOAD_RECEIPT_INVALID') throw err;
+      clearChunkCache(file, totalParts);
     }
   }
 
@@ -230,7 +239,6 @@ async function uploadFileOnce(file, onProgress, folderId, signal) {
     const cached = getCachedChunk(file, i);
     if (cached) {
       parts.push(cached);
-      if (i === 0 && cached.thumb_file_id) firstThumb = cached.thumb_file_id;
       const chunkSize = Math.min(CHUNK_SIZE, file.size - i * CHUNK_SIZE);
       baseLoaded += chunkSize;
       onProgress({ loaded: baseLoaded, total: file.size, partIndex: i + 1, totalParts, phase: i + 1 === totalParts ? 'processing' : 'uploading' });
@@ -265,7 +273,6 @@ async function uploadFileOnce(file, onProgress, folderId, signal) {
 
     setCachedChunk(file, i, data);
     parts.push(data);
-    if (i === 0 && data.thumb_file_id) firstThumb = data.thumb_file_id;
     baseLoaded += chunkSize;
 
     onProgress({ loaded: baseLoaded, total: file.size, partIndex: i + 1, totalParts, phase: i + 1 === totalParts ? 'processing' : 'uploading' });
@@ -275,8 +282,7 @@ async function uploadFileOnce(file, onProgress, folderId, signal) {
     filename: file.name,
     mime: file.type || 'application/octet-stream',
     size: file.size,
-    parts: parts.map(({ index, file_id, message_id, size }) => ({ index, file_id, message_id, size })),
-    thumb_file_id: firstThumb,
+    parts: parts.map(({ receipt }) => ({ receipt })),
     folder_id: folderId ?? null,
   };
 
@@ -284,9 +290,17 @@ async function uploadFileOnce(file, onProgress, folderId, signal) {
 
   onProgress({ loaded: file.size, total: file.size, partIndex: totalParts, totalParts, phase: 'finalizing' });
 
-  const result = await finalizeUpload(finalizeData, signal);
-  clearChunkCache(file, totalParts);
-  return result;
+  try {
+    const result = await finalizeUpload(finalizeData, signal);
+    clearChunkCache(file, totalParts);
+    return result;
+  } catch (err) {
+    if (err?.code === 'UPLOAD_RECEIPT_INVALID' && retryInvalidReceipt) {
+      clearChunkCache(file, totalParts);
+      return uploadFileOnce(file, onProgress, folderId, signal, false);
+    }
+    throw err;
+  }
 }
 
 export async function uploadFile(file, onProgress, folderId, signal) {

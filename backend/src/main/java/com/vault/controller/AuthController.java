@@ -104,19 +104,23 @@ public class AuthController {
     // ─── Helpers ──────────────────────────────────────────────────────────────
 
     public boolean isUnlocked(HttpServletRequest request) {
+        return getSessionIdentity(request) != null;
+    }
+
+    public String getSessionIdentity(HttpServletRequest request) {
         // Check cookie
         String session = getCookieValue(request, gateService.cookieName());
-        if (session != null && gateService.isValidSession(session)) return true;
+        if (session != null && gateService.isValidSession(session)) return session;
         // Check Authorization header
         String auth = request.getHeader("Authorization");
         if (auth != null && auth.toLowerCase().startsWith("bearer ")) {
             String token = auth.substring(7).trim();
-            return gateService.isValidSession(token);
+            if (gateService.isValidSession(token)) return token;
         }
         // Check ?t= query param
         String t = request.getParameter("t");
-        if (t != null) return gateService.isValidSession(t);
-        return false;
+        if (t != null && gateService.isValidSession(t)) return t;
+        return null;
     }
 
     private String getCookieValue(HttpServletRequest request, String name) {

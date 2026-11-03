@@ -820,7 +820,7 @@ function FileKindIcon({ kind, className }) {
     }
 }
 function FileGridCard({ file, token, isSelected, hasSelection, allowDownload, onToggleSelect, onPreview, onDownload, }) {
-    const thumbUrl = file.thumb_file_id ? `/api/shares/${token}/files/${file.id}/thumb` : null;
+    const thumbUrl = file.has_thumbnail ? `/api/shares/${token}/files/${file.id}/thumb` : null;
     return (<div onClick={onPreview} className={`group relative rounded-2xl border bg-card overflow-hidden hover:border-primary/50 hover:bg-card/90 transition-all cursor-pointer flex flex-col justify-between shadow-xs ${isSelected ? "border-primary ring-2 ring-primary/20 bg-primary/5" : "border-border"}`}>
       <div className="aspect-square bg-muted/40 relative overflow-hidden flex items-center justify-center">
         {thumbUrl ? (<img src={thumbUrl} alt={file.filename} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" loading="lazy" onError={(e) => {

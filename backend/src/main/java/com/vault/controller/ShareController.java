@@ -37,14 +37,17 @@ public class ShareController {
     private final FilesDbService filesDb;
     private final TelegramService telegram;
     private final AuthController auth;
+    private final UploadReceiptService uploadReceipts;
 
     public ShareController(SharesDbService sharesDb, FoldersDbService foldersDb,
-                            FilesDbService filesDb, TelegramService telegram, AuthController auth) {
+                            FilesDbService filesDb, TelegramService telegram, AuthController auth,
+                            UploadReceiptService uploadReceipts) {
         this.sharesDb = sharesDb;
         this.foldersDb = foldersDb;
         this.filesDb = filesDb;
         this.telegram = telegram;
         this.auth = auth;
+        this.uploadReceipts = uploadReceipts;
     }
 
     // ─── Folder share management ──────────────────────────────────────────────
@@ -263,10 +266,9 @@ public class ShareController {
             String partName = totalParts > 1 ? filename + ".part" + String.format("%04d", index) : filename;
             String caption = totalParts > 1 ? filename + " (part " + (index + 1) + "/" + totalParts + ")" : filename;
 
-            Map<String, Object> result = sendFileToTelegram(bytes, partName, mime, caption, forceDocument);
-            result.put("index", index);
-            result.put("size", bytes.length);
-            return ResponseEntity.ok(result);
+            Map<String, Object> telegramResult = sendFileToTelegram(bytes, partName, mime, caption, forceDocument);
+            String scope = "session:" + auth.getSessionIdentity(request);
+            return ResponseEntity.ok(uploadReceiptResponse(telegramResult, index, bytes.length, scope));
         } catch (Exception e) {
             log.error("uploadChunk error", e);
             return ResponseEntity.status(502).body(Map.of("error", e.getMessage()));
@@ -279,7 +281,7 @@ public class ShareController {
             HttpServletRequest request) {
 
         if (!auth.isUnlocked(request)) return ResponseEntity.status(401).body(Map.of("error", "locked"));
-        return doFinalize(body);
+        return doFinalize(body, "session:" + auth.getSessionIdentity(request));
     }
 
     // ─── Share token endpoints ────────────────────────────────────────────────
@@ -334,7 +336,7 @@ public class ShareController {
             ));
             resp.put("expires_at", share.getExpiresAt());
             resp.put("folders", folders);
-            resp.put("files", files);
+            resp.put("files", files.stream().map(this::publicFileDto).toList());
             resp.put("share", share);
 
             return ResponseEntity.ok(resp);
@@ -399,13 +401,17 @@ public class ShareController {
 
         try {
             FolderShareRow share = sharesDb.validateShareToken(token);
-            if (share == null) {
+            if (share == null || !share.isAllowDownload()) {
                 response.sendError(403);
                 return;
             }
             FileRow file = filesDb.getFile(fileId);
             if (file == null || file.getThumbFileId() == null) {
                 response.sendError(404);
+                return;
+            }
+            if (!isFolderInShareTree(file.getFolderId(), share.getFolderId())) {
+                response.sendError(403);
                 return;
             }
             InputStream stream = telegram.fetchTelegramFile(file.getThumbFileId(), null);
@@ -426,8 +432,8 @@ public class ShareController {
             FolderShareRow share = sharesDb.validateShareToken(token);
             if (share == null || !share.isAllowUpload()) return ResponseEntity.status(403).body(Map.of("error", "not allowed"));
 
-            String folderId = (String) body.getOrDefault("folder_id", share.getFolderId());
-            boolean folderIdIsNull = folderId == null || folderId.equals("null") || folderId.isBlank();
+            String folderId = sharedUploadFolderId(body, share);
+            if (folderId == null) return ResponseEntity.status(403).body(Map.of("error", "folder not in share tree"));
 
             if (body.containsKey("files")) {
                 @SuppressWarnings("unchecked")
@@ -441,7 +447,7 @@ public class ShareController {
                         Number sizeNum = (Number) fileInfo.get("size");
                         long fsize = sizeNum != null ? sizeNum.longValue() : 0L;
                         if (fname != null) {
-                            FileRow dup = filesDb.findDuplicateFile(fname, fsize, folderIdIsNull ? null : folderId, folderIdIsNull);
+                            FileRow dup = filesDb.findDuplicateFile(fname, fsize, folderId, false);
                             if (dup != null) {
                                 duplicateIndexes.add(i);
                             }
@@ -455,9 +461,11 @@ public class ShareController {
             Number sizeNum = (Number) body.get("size");
             long size = sizeNum != null ? sizeNum.longValue() : 0L;
 
-            FileRow duplicate = filesDb.findDuplicateFile(filename, size, folderIdIsNull ? null : folderId, folderIdIsNull);
+            FileRow duplicate = filesDb.findDuplicateFile(filename, size, folderId, false);
             if (duplicate != null) {
-                return ResponseEntity.status(409).body(Map.of("error", "DUPLICATE_FILE", "existingFile", duplicate));
+                return ResponseEntity.status(409).body(Map.of(
+                        "error", "DUPLICATE_FILE",
+                        "existingFile", publicFileDto(duplicate)));
             }
             return ResponseEntity.ok(Map.of("ok", true));
         } catch (Exception e) {
@@ -484,10 +492,8 @@ public class ShareController {
             String partName = totalParts > 1 ? filename + ".part" + String.format("%04d", index) : filename;
             String caption = totalParts > 1 ? filename + " (part " + (index + 1) + "/" + totalParts + ")" : filename;
 
-            Map<String, Object> result = sendFileToTelegram(bytes, partName, mime, caption, forceDocument);
-            result.put("index", index);
-            result.put("size", bytes.length);
-            return ResponseEntity.ok(result);
+            Map<String, Object> telegramResult = sendFileToTelegram(bytes, partName, mime, caption, forceDocument);
+            return ResponseEntity.ok(uploadReceiptResponse(telegramResult, index, bytes.length, "share:" + token));
         } catch (Exception e) {
             return ResponseEntity.status(502).body(Map.of("error", e.getMessage()));
         }
@@ -502,12 +508,11 @@ public class ShareController {
             FolderShareRow share = sharesDb.validateShareToken(token);
             if (share == null || !share.isAllowUpload()) return ResponseEntity.status(403).body(Map.of("error", "not allowed"));
 
-            // Override folder_id with share's folder if not set or not in share tree
-            if (!body.containsKey("folder_id") || body.get("folder_id") == null) {
-                body = new HashMap<>(body);
-                body.put("folder_id", share.getFolderId());
-            }
-            return doFinalize(body);
+            String folderId = sharedUploadFolderId(body, share);
+            if (folderId == null) return ResponseEntity.status(403).body(Map.of("error", "folder not in share tree"));
+            Map<String, Object> scopedBody = new HashMap<>(body);
+            scopedBody.put("folder_id", folderId);
+            return doFinalize(scopedBody, "share:" + token);
         } catch (Exception e) {
             return ResponseEntity.status(500).body(Map.of("error", e.getMessage()));
         }
@@ -788,20 +793,81 @@ public class ShareController {
         return baos.toByteArray();
     }
 
-    private ResponseEntity<?> doFinalize(Map<String, Object> body) {
+    private Map<String, Object> uploadReceiptResponse(
+            Map<String, Object> telegramResult, int index, long size, String scope) {
+        String fileId = (String) telegramResult.get("file_id");
+        Number messageId = (Number) telegramResult.get("message_id");
+        String thumbFileId = (String) telegramResult.get("thumb_file_id");
+        String receipt = uploadReceipts.issue(fileId, messageId.longValue(), size, index, thumbFileId, scope);
+        return Map.of("index", index, "size", size, "receipt", receipt);
+    }
+
+    private String sharedUploadFolderId(Map<String, Object> body, FolderShareRow share) {
+        Object rawFolderId = body.get("folder_id");
+        if (rawFolderId != null && !(rawFolderId instanceof String)) return null;
+        String folderId = (String) rawFolderId;
+        if (folderId == null || folderId.isBlank() || "null".equals(folderId)) {
+            folderId = share.getFolderId();
+        }
+        return isFolderInShareTree(folderId, share.getFolderId()) ? folderId : null;
+    }
+
+    private Map<String, Object> publicFileDto(FileRow file) {
+        Map<String, Object> dto = new LinkedHashMap<>();
+        dto.put("id", file.getId());
+        dto.put("filename", file.getFilename());
+        dto.put("mime", file.getMime());
+        dto.put("size_bytes", file.getSizeBytes());
+        dto.put("kind", file.getKind());
+        dto.put("tags", file.getTags());
+        dto.put("has_thumbnail", file.getThumbFileId() != null);
+        dto.put("folder_id", file.getFolderId());
+        dto.put("created_at", file.getCreatedAt());
+        dto.put("updated_at", file.getUpdatedAt());
+        return dto;
+    }
+
+    private ResponseEntity<?> doFinalize(Map<String, Object> body, String uploadScope) {
         try {
-            @SuppressWarnings("unchecked")
-            List<Map<String, Object>> rawParts = (List<Map<String, Object>>) body.get("parts");
-            String filename = (String) body.get("filename");
+            Object rawPartsValue = body.get("parts");
+            if (!(rawPartsValue instanceof List<?> rawParts) || rawParts.isEmpty()) {
+                return ResponseEntity.badRequest().body(Map.of("error", "upload parts required"));
+            }
+            Object filenameValue = body.get("filename");
+            if (!(filenameValue instanceof String filename) || filename.isBlank()) {
+                return ResponseEntity.badRequest().body(Map.of("error", "filename required"));
+            }
             String mime = (String) body.getOrDefault("mime", "application/octet-stream");
-            long size = ((Number) body.get("size")).longValue();
-            String thumbFileId = (String) body.get("thumb_file_id");
+            if (!(body.get("size") instanceof Number sizeValue) || sizeValue.longValue() < 0) {
+                return ResponseEntity.badRequest().body(Map.of("error", "valid size required"));
+            }
+            long size = sizeValue.longValue();
             String folderId = (String) body.get("folder_id");
             boolean allowDuplicate = Boolean.TRUE.equals(body.get("allow_duplicate"));
 
-            // Sort parts
-            List<Map<String, Object>> parts = new ArrayList<>(rawParts);
-            parts.sort(Comparator.comparingInt(p -> ((Number) p.get("index")).intValue()));
+            List<UploadReceiptService.ReceiptClaims> claims = new ArrayList<>();
+            for (Object rawPart : rawParts) {
+                if (!(rawPart instanceof Map<?, ?> part) || !(part.get("receipt") instanceof String receipt)) {
+                    return invalidUploadReceiptResponse();
+                }
+                UploadReceiptService.ReceiptClaims verified = uploadReceipts.verify(receipt, uploadScope);
+                if (verified == null) {
+                    return invalidUploadReceiptResponse();
+                }
+                claims.add(verified);
+            }
+            claims.sort(Comparator.comparingInt(UploadReceiptService.ReceiptClaims::index));
+            long verifiedSize = 0;
+            for (int i = 0; i < claims.size(); i++) {
+                UploadReceiptService.ReceiptClaims claim = claims.get(i);
+                if (claim.index() != i || claim.size() > size - verifiedSize) {
+                    return ResponseEntity.badRequest().body(Map.of("error", "upload parts do not match declared size"));
+                }
+                verifiedSize += claim.size();
+            }
+            if (verifiedSize != size) {
+                return ResponseEntity.badRequest().body(Map.of("error", "upload parts do not match declared size"));
+            }
 
             // Duplicate check
             if (!allowDuplicate) {
@@ -816,12 +882,11 @@ public class ShareController {
                 }
             }
 
-            // Build parts list for DB
-            List<FileRow.FilePart> fileParts = parts.stream().map(p -> FileRow.FilePart.builder()
-                    .index(((Number) p.get("index")).intValue())
-                    .fileId((String) p.get("file_id"))
-                    .messageId(((Number) p.get("message_id")).longValue())
-                    .size(((Number) p.get("size")).longValue())
+            List<FileRow.FilePart> fileParts = claims.stream().map(claim -> FileRow.FilePart.builder()
+                    .index(claim.index())
+                    .fileId(claim.fileId())
+                    .messageId(claim.messageId())
+                    .size(claim.size())
                     .build()
             ).toList();
 
@@ -832,7 +897,7 @@ public class ShareController {
             row.put("kind", TelegramService.kindFromMime(mime != null ? mime : ""));
             row.put("parts", fileParts);
             row.put("tags", List.of());
-            row.put("thumb_file_id", thumbFileId);
+            row.put("thumb_file_id", claims.get(0).thumbFileId());
             row.put("folder_id", (folderId == null || "null".equals(folderId)) ? null : folderId);
 
             FileRow file = filesDb.insertFile(row);
@@ -841,6 +906,12 @@ public class ShareController {
             log.error("doFinalize error", e);
             return ResponseEntity.status(500).body(Map.of("error", e.getMessage()));
         }
+    }
+
+    private ResponseEntity<?> invalidUploadReceiptResponse() {
+        return ResponseEntity.badRequest().body(Map.of(
+                "error", "UPLOAD_RECEIPT_INVALID",
+                "message", "Upload receipt is invalid or expired"));
     }
 
     private boolean isFolderInShareTree(String folderId, String rootFolderId) {
