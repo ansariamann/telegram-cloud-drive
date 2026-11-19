@@ -1,530 +1,343 @@
-# 🔐 Vault — Telegram Cloud Drive
+# Vault — Telegram Cloud Drive
 
-> **A modern, private, self-hosted cloud drive backed by Telegram and Supabase** — store, organize, preview, and stream unlimited files through an elegant web interface, using your private Telegram channel/group as free, zero-cost cloud object storage.
+Vault is a self-hosted file manager that uses a Telegram chat as its binary store and Supabase Postgres as its metadata store. A React single-page application provides the drive UI; a Spring Boot API enforces the passcode gate, coordinates uploads and downloads, and keeps Telegram and database records in sync.
 
----
+> Vault is intended for personal or trusted-use deployments. Telegram Bot API and account limits still apply; this project does not turn Telegram into a general-purpose object-store SLA.
 
-## 📋 Table of Contents
+## Contents
 
-- [Overview](#-overview)
-- [Architecture](#-architecture)
-- [Features & Capabilities](#-features--capabilities)
-- [Prerequisites](#-prerequisites)
-- [Environment Configuration](#-environment-configuration)
-- [Database Schema (Supabase SQL)](#-database-schema-supabase-sql)
-- [Step-by-Step Setup Guide](#-step-by-step-setup-guide)
-  - [1. Clone Repository](#1-clone-repository)
-  - [2. Configure Telegram Bot & Chat](#2-configure-telegram-bot--chat)
-  - [3. Configure Supabase](#3-configure-supabase)
-  - [4. Set Up Environment Variables](#4-set-up-environment-variables)
-  - [5. Run Java Spring Boot Backend](#5-run-java-spring-boot-backend)
-  - [6. Run React Frontend](#6-run-react-frontend)
-- [Production Deployment](#-production-deployment)
-- [Complete REST API Reference](#-complete-rest-api-reference)
-  - [Authentication & Status](#1-authentication--status)
-  - [Files API](#2-files-api)
-  - [Folders API](#3-folders-api)
-  - [Uploads API](#4-uploads-api)
-  - [Share Links API](#5-share-links-api)
-- [Security Model](#-security-model)
-- [Project Structure](#-project-structure)
-- [Troubleshooting](#-troubleshooting)
-- [License](#-license)
+- [What it does](#what-it-does)
+- [Architecture](#architecture)
+- [Technology](#technology)
+- [Repository layout](#repository-layout)
+- [Requirements](#requirements)
+- [Configuration](#configuration)
+- [Set up locally](#set-up-locally)
+- [Run with Docker](#run-with-docker)
+- [How files move through the system](#how-files-move-through-the-system)
+- [Data model](#data-model)
+- [API overview](#api-overview)
+- [Security notes](#security-notes)
+- [Development and verification](#development-and-verification)
+- [Troubleshooting](#troubleshooting)
 
----
+## What it does
 
-## 🌟 Overview
+- Locks the private drive behind one application passcode.
+- Stores file metadata, folders, tags, file-part references, and sharing settings in Supabase Postgres.
+- Uploads file bytes to a Telegram bot chat. The client splits larger uploads into parts; the backend records the Telegram file/message identifiers only after validated finalization.
+- Browses, searches, filters, sorts, renames, moves, previews, streams, downloads, and deletes files.
+- Organizes files into nested folders and exposes folder breadcrumbs.
+- Creates public, revocable folder links with separate upload and download permissions plus optional expiry.
+- Streams files from Telegram and packages selected files or folder contents into ZIP downloads.
 
-**Vault** bridges the Telegram Bot API with a modern web file manager:
-- **Zero Cloud Storage Bills**: Files are uploaded to and retained in your private Telegram group or supergroup.
-- **No File Size Caps**: Telegram has a 50 MB per-file bot limit. Vault solves this by automatically splitting large files into ≤45 MB chunks on upload and seamlessly stitching them back together on download and streaming.
-- **Fast Metadata & Indexing**: Powered by Supabase PostgreSQL for millisecond search, folder hierarchies, and sharing permissions.
-- **Enterprise-Grade Java Backend**: Spring Boot 3 + Java 17 for robust multi-threaded streaming, rate limiting, and security.
-- **Clean React UI**: Fast, responsive single-page application built with React, Vite, and Lucide icons.
+## Architecture
 
----
+```mermaid
+flowchart TB
+    user[Private drive user]
+    visitor[Share-link visitor]
 
-## 🏗️ Architecture
+    subgraph browser[Browser]
+        spa[React + Vite single-page app]
+        shared[Public shared-folder route]
+    end
 
-```
-┌────────────────────────────────────────────────────────┐
-│                   React + Vite UI                      │
-│        (File Explorer, Previews, Drag & Drop)          │
-└──────────────────────────┬─────────────────────────────┘
-                           │ HTTP / JSON & Streams (port 5173 -> 8080)
-┌──────────────────────────▼─────────────────────────────┐
-│             Java Spring Boot 3 Backend                 │
-│                                                        │
-│  • Auth & Session Guard (HMAC-SHA256, timing-safe)     │
-│  • In-Memory Bucket Token Rate Limiting (Leaky Bucket) │
-│  • Chunked Upload Coordinator (≤45 MB part validation) │
-│  • High-throughput Range / Chunk Byte Streaming Pipe   │
-│  • ZIP Packaging Engine (Path Traversal Protected)     │
-└──────────────┬───────────────────────────┬─────────────┘
-               │                           │
-      Supabase REST API             Telegram Bot API
-               │                           │
-┌──────────────▼────────────┐  ┌───────────▼─────────────┐
-│   Supabase (PostgreSQL)   │  │   Telegram Supergroup   │
-│  • files table            │  │  • Stored binary chunks │
-│  • folders table          │  │  • Document file IDs    │
-│  • folder_shares table    │  │  • Thumbnails           │
-└───────────────────────────┘  └─────────────────────────┘
-```
+    subgraph edge[Web delivery]
+        vite[Vite dev server<br/>:5173]
+        nginx[Nginx production container<br/>:80]
+    end
 
----
+    subgraph api[Spring Boot API :8080]
+        auth[AuthController<br/>passcode + signed 15-minute session]
+        files[FileController<br/>files, streams, thumbnails, ZIPs]
+        folders[FolderController<br/>folder CRUD + breadcrumbs]
+        shares[ShareController<br/>shares, uploads, upload receipts]
+        dbservices[Supabase REST services]
+        tgservice[Telegram service / Bot API client]
+    end
 
-## ✨ Features & Capabilities
+    subgraph data[External services]
+        postgres[(Supabase Postgres<br/>files • folders • folder_shares)]
+        telegram[Telegram Bot API + storage chat<br/>messages hold file parts and thumbnails]
+    end
 
-- 🔒 **Passcode Protection**: Protect the entire vault with a secure passcode. Sessions use HMAC-SHA256 signed HTTP-only cookies with constant-time equality comparisons.
-- 📁 **Hierarchical Folders**: Unlimited nested directories with instant breadcrumb traversal and folder creation/renaming/deletion.
-- 🧩 **Smart Multi-part Uploads**: Automatically splits files larger than 45 MB into sequential chunks, uploads each to Telegram, and records part identifiers in PostgreSQL.
-- 📺 **On-the-Fly Media Streaming**: Supports HTTP `Range` requests for video and audio playback directly from Telegram's CDN without downloading the entire file first.
-- 🖼️ **Inline Previews**: Live viewer for images, videos, audio, and PDFs with thumbnail previews.
-- 🔍 **Full-Text File Search**: Instant client and server filtering by file name and folder scope.
-- 🏷️ **Type Filters & Sorting**: Filter by Photos, Videos, Audio, Documents, Archives, or Code; sort by Name, Size, or Date.
-- 🔗 **Folder Sharing**: Generate shareable public links with optional write permissions (allowing third parties to upload into your shared folder or download folders as ZIP).
-- 📦 **Bulk ZIP Downloads**: Download any folder or file selection as a compressed ZIP file on demand.
-- 🛡️ **Hardened Security**: Includes rate limiting on upload checks, signed session validation, upload file size limits, MIME type enforcement, and zip slip traversal mitigation.
+    user --> spa
+    visitor --> shared
+    spa -. development .-> vite
+    vite -->|/api proxy| api
+    spa -. production .-> nginx
+    shared -. production .-> nginx
+    nginx -->|/api reverse proxy| api
 
----
-
-## 📦 Prerequisites
-
-Before starting, ensure your system has:
-
-1. **Java Development Kit (JDK)**: Java 17 or higher (`java -version`).
-2. **Node.js**: Node.js 18.x or higher and `npm` (`node -v`).
-3. **Telegram Account**: A bot created via [@BotFather](https://t.me/BotFather) and a private channel or group.
-4. **Supabase Account**: A free project created at [supabase.com](https://supabase.com).
-
----
-
-## ⚙️ Environment Configuration
-
-Create a `.env` file in the project root directory (or configure system environment variables):
-
-```env
-# ========================================================
-# Supabase Configuration
-# ========================================================
-SUPABASE_URL=https://your-project-id.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=eyJh...your-service-role-key...
-
-# ========================================================
-# Telegram Bot Configuration
-# ========================================================
-TELEGRAM_BOT_TOKEN=1234567890:ABCdefGhIJKlmNoPQRsTUVwxyZ
-TELEGRAM_CHAT_ID=-1001234567890
-
-# ========================================================
-# Vault Security & Session
-# ========================================================
-VAULT_PASSCODE=your_vault_passcode_here
-SESSION_SECRET=a_long_random_string_at_least_32_characters_for_hmac
-
-# ========================================================
-# Server Configuration (Optional defaults)
-# ========================================================
-SERVER_PORT=8080
-ALLOWED_ORIGIN=http://localhost:5173
+    spa -->|authenticated API calls| auth
+    spa --> files
+    spa --> folders
+    spa --> shares
+    shared -->|token-scoped API calls| shares
+    files --> dbservices
+    folders --> dbservices
+    shares --> dbservices
+    dbservices -->|service-role REST requests| postgres
+    files --> tgservice
+    shares --> tgservice
+    tgservice -->|send, getFile, download, delete message| telegram
 ```
 
-### Environment Variables Detail
+### Trust boundaries
 
-| Variable | Required | Description |
-|---|---|---|
-| `SUPABASE_URL` | **Yes** | Your Supabase Project URL (`https://xyz.supabase.co`) |
-| `SUPABASE_SERVICE_ROLE_KEY` | **Yes** | The `service_role` secret key from Supabase (bypasses RLS for backend CRUD) |
-| `TELEGRAM_BOT_TOKEN` | **Yes** | HTTP Bot Token obtained from [@BotFather](https://t.me/BotFather) |
-| `TELEGRAM_CHAT_ID` | **Yes** | Negative integer ID of the target group/supergroup (e.g. `-100...`) |
-| `VAULT_PASSCODE` | **Yes** | Passcode users enter on the web page to unlock the vault |
-| `SESSION_SECRET` | **Yes** | 32+ character random secret used for HMAC-SHA256 session token signatures |
-| `SERVER_PORT` | No | Java Spring Boot server port (default: `8080`) |
-| `ALLOWED_ORIGIN` | No | CORS allowed origin for frontend dev server (default: `http://localhost:5173`) |
+- The browser never receives the Telegram bot token, Supabase service-role key, or session secret.
+- Only the Spring Boot service talks to Supabase with `SUPABASE_SERVICE_ROLE_KEY` and to Telegram with `TELEGRAM_BOT_TOKEN`.
+- Metadata lives in Postgres; the actual file bytes live in Telegram messages referenced by `parts` JSON.
+- Public share routes are authorized by an active, non-expired share token and its permissions, not by a private-drive session.
 
----
+## Technology
 
-## 🗄️ Database Schema (Supabase SQL)
+| Layer | Implementation |
+| --- | --- |
+| Frontend | React 19, Vite 8, React Router, TanStack Query, Tailwind CSS, Radix UI |
+| API | Java 17, Spring Boot 3.3, Spring MVC, Jackson |
+| Metadata | Supabase Postgres, accessed through its REST API with the service-role key |
+| Binary storage | Telegram Bot API and a bot-administered chat/channel |
+| Deployment | Docker multi-stage builds, Nginx reverse proxy |
 
-In your **Supabase Dashboard** -> **SQL Editor**, run the following migration:
+## Repository layout
 
-```sql
--- Create folders table
-CREATE TABLE IF NOT EXISTS public.folders (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name TEXT NOT NULL,
-    parent_id UUID REFERENCES public.folders(id) ON DELETE CASCADE,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-
--- Create files table
-CREATE TABLE IF NOT EXISTS public.files (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    folder_id UUID REFERENCES public.folders(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    size BIGINT NOT NULL DEFAULT 0,
-    mime_type TEXT,
-    telegram_file_id TEXT,
-    parts JSONB DEFAULT '[]'::jsonb,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-);
-
--- Create folder_shares table
-CREATE TABLE IF NOT EXISTS public.folder_shares (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    folder_id UUID NOT NULL REFERENCES public.folders(id) ON DELETE CASCADE,
-    token TEXT UNIQUE NOT NULL,
-    allow_upload BOOLEAN DEFAULT FALSE,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    expires_at TIMESTAMPTZ
-);
-
--- Create helpful indexes
-CREATE INDEX IF NOT EXISTS idx_files_folder_id ON public.files(folder_id);
-CREATE INDEX IF NOT EXISTS idx_files_name ON public.files(name);
-CREATE INDEX IF NOT EXISTS idx_folders_parent_id ON public.folders(parent_id);
-CREATE INDEX IF NOT EXISTS idx_shares_token ON public.folder_shares(token);
-CREATE INDEX IF NOT EXISTS idx_shares_folder_id ON public.folder_shares(folder_id);
-
--- Enable Row Level Security (RLS)
-ALTER TABLE public.folders ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.files ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.folder_shares ENABLE ROW LEVEL SECURITY;
-
--- Note: The Spring Boot backend connects using the SUPABASE_SERVICE_ROLE_KEY,
--- which automatically bypasses RLS while keeping direct public anonymous access denied.
+```text
+.
+├── frontend/                   # React single-page application
+│   ├── src/components/         # File manager, previews, folder and share dialogs
+│   ├── src/routes/             # Unlock, Settings, and public-share pages
+│   ├── src/lib/                # API client, upload/chunk, formatting helpers
+│   ├── nginx.conf              # SPA serving and /api production proxy
+│   └── Dockerfile
+├── backend/                    # Spring Boot application
+│   ├── src/main/java/com/vault/
+│   │   ├── controller/         # Auth, file, folder, share/upload endpoints
+│   │   ├── service/            # Telegram, Supabase, session, receipt services
+│   │   └── model/              # Database row representations
+│   ├── src/test/               # Upload receipt tests
+│   └── Dockerfile
+├── supabase/migrations/        # Postgres schema, RLS, indexes, share tables
+├── docker-compose.yml          # Backend + Nginx frontend services
+├── .env.example                # Configuration template
+└── package.json                # Convenient root development commands
 ```
 
----
+## Requirements
 
-## 🚀 Step-by-Step Setup Guide
+- JDK 17+ (the backend Maven wrapper downloads Maven if needed)
+- Node.js 20+ and npm for frontend development
+- Docker Desktop and Docker Compose for the container deployment path
+- A Telegram bot, added as an administrator to a private target chat/channel
+- A Supabase project
 
-### 1. Clone Repository
+## Configuration
 
-```bash
-git clone https://github.com/ansariamann/telegram-cloud-drive.git
-cd telegram-cloud-drive
+Copy the template before starting:
+
+```powershell
+Copy-Item .env.example .env
 ```
 
-### 2. Configure Telegram Bot & Chat
+Set the following variables in `.env`. Keep this file private; it is intentionally ignored by Git.
 
-1. Open Telegram and message [@BotFather](https://t.me/BotFather).
-2. Send `/newbot`, name your bot, and copy the **API Token** (`TELEGRAM_BOT_TOKEN`).
-3. Create a **New Group** or **Channel** in Telegram (e.g. "My Vault Storage").
-4. Add your bot into the group/channel and promote it to **Administrator** (with "Post Messages" and "Delete Messages" permissions).
-5. Obtain the group's `TELEGRAM_CHAT_ID`:
-   - Send any test message in your group.
-   - Open: `https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getUpdates` in your browser.
-   - Look for `"chat":{"id":-100xxxxxxxxx}`.
-   - Copy this number (including the minus sign) to `TELEGRAM_CHAT_ID`.
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `SUPABASE_URL` | Yes | Supabase project URL used by the backend. |
+| `SUPABASE_SERVICE_ROLE_KEY` | Yes | Server-only key used for metadata CRUD. Never put it in browser code. |
+| `TELEGRAM_BOT_TOKEN` | Yes | Bot token issued by BotFather. |
+| `TELEGRAM_CHAT_ID` | Yes | Numeric ID of the storage chat/channel, usually beginning with `-100`. |
+| `APP_PASSCODE` | Yes | Passcode required to unlock the private drive. |
+| `SESSION_SECRET` | Yes | Random secret used to sign sessions and upload receipts. |
+| `FILE_URL_SIGNING_SECRET` | No, currently unused by this backend | Reserved in the template for compatibility/future URL-signing work. |
+| `SUPABASE_PROJECT_ID`, `SUPABASE_PUBLISHABLE_KEY`, `VITE_*` | No, currently unused by this frontend/backend path | Optional project metadata values retained in the template. Do not expose service-role credentials through `VITE_*`. |
 
-### 3. Configure Supabase
+Generate a suitable secret, for example:
 
-1. Go to [supabase.com](https://supabase.com) and create a new project.
-2. Under **Project Settings** -> **API**, copy:
-   - **Project URL** -> `SUPABASE_URL`
-   - **service_role key** (Secret) -> `SUPABASE_SERVICE_ROLE_KEY`
-3. Under **SQL Editor**, paste and run the SQL migration provided above.
-
-### 4. Set Up Environment Variables
-
-Create `.env` in the root of the project with your secrets:
-
-```env
-SUPABASE_URL=https://abcdefgh.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=eyJh...
-TELEGRAM_BOT_TOKEN=123456789:AA...
-TELEGRAM_CHAT_ID=-1001234567890
-VAULT_PASSCODE=mypassword123
-SESSION_SECRET=e7b415e98f62c0b5f1345dc6189ea7303e48e894c25f6904bf35041a
+```powershell
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-### 5. Run Java Spring Boot Backend
+### Telegram preparation
 
-The backend automatically loads your `.env` file upon startup.
+1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
+2. Create a private group or channel for storage.
+3. Add the bot and grant enough administrator rights to post messages and delete messages.
+4. Send a message in the target chat, call Telegram's `getUpdates` endpoint for the bot, and use the returned chat ID as `TELEGRAM_CHAT_ID`.
 
-```bash
-cd backend
+### Database preparation
 
-# On Windows:
-.\mvnw.cmd spring-boot:run
+Apply the SQL files in [`supabase/migrations`](supabase/migrations) to the target Supabase project in chronological order. They create:
 
-# On Linux / macOS:
-./mvnw spring-boot:run
-```
+- `files`, including metadata, tags, thumbnail ID, folder ID, and a JSONB array of Telegram part references;
+- `folders`, with a self-referencing parent relation;
+- `folder_shares`, with token, permissions, lifecycle, and expiry fields;
+- indexes, timestamp triggers, Row Level Security, and deny-all direct-access policies.
 
-The server starts at `http://localhost:8080`.
-Verify backend status by browsing to: `http://localhost:8080/api/status` (should return `{"status":"ok"}`).
+The backend uses the service-role key, so it can operate despite the deny-all public policies. Do not replace that arrangement with client-side service-role access.
 
-### 6. Run React Frontend
+## Set up locally
 
-In another terminal window:
+Install frontend dependencies and start both processes in separate terminals:
 
-```bash
-cd frontend
+```powershell
+# Terminal 1 — from the repository root
+npm run dev:backend
 
-# Install dependencies (first time only)
+# Terminal 2 — from the repository root
 npm install
-
-# Start development server
-npm run dev
+npm run dev:frontend
 ```
 
-Open `http://localhost:5173` in your browser. Enter your `VAULT_PASSCODE` to unlock your drive!
+Open <http://localhost:5173>. Vite proxies `/api` requests to `http://localhost:8080`.
 
----
+The backend's dotenv configuration searches for `.env` in its working directory and then in the parent directory. Therefore, the root `.env` works when running `npm run dev:backend` or launching from `backend/`.
 
-## 🚢 Production Deployment
+Quick health check:
 
-### 1. Build Backend JAR
-```bash
-cd backend
-./mvnw clean package -DskipTests
-```
-This produces `backend/target/vault-backend-1.0.0.jar`.
-
-Run the production JAR:
-```bash
-java -jar backend/target/vault-backend-1.0.0.jar
+```powershell
+Invoke-RestMethod http://localhost:8080/api/status
 ```
 
-### 2. Build Frontend Static Assets
-```bash
-cd frontend
-npm run build
-```
-This outputs compiled, optimized assets to `frontend/dist/`.
+Expected response:
 
-### 3. Production Deployment Topologies
-- **Option A (Reverse Proxy / Nginx / Caddy)**: Serve `frontend/dist` statically on port 80/443 and proxy `/api/*` to `http://127.0.0.1:8080`.
-- **Option B (Embedded)**: Copy the contents of `frontend/dist/*` into `backend/src/main/resources/static/` and package into a single executable jar.
-
----
-
-## 📡 Complete REST API Reference
-
-All protected API endpoints require an active session cookie (`vault_session`) or a valid folder share token where indicated.
-
-### 1. Authentication & Status
-
-| Method | Endpoint | Description | Auth Required |
-|---|---|---|---|
-| `GET` | `/api/status` | Check API health | No |
-| `POST` | `/api/unlock` | Validate passcode & obtain `vault_session` cookie | No |
-| `POST` | `/api/lock` | Invalidate session and clear auth cookie | Yes |
-| `GET` | `/api/whoami` | Verify current session validity | No |
-
-#### `POST /api/unlock`
-**Request Body:**
 ```json
-{
-  "passcode": "your_vault_passcode"
-}
-```
-**Response (200 OK):**
-```json
-{
-  "unlocked": true
-}
-```
-*Sets `Set-Cookie: vault_session=<hmac-signed-token>; Path=/; HttpOnly; SameSite=Lax`*
-
----
-
-### 2. Files API
-
-| Method | Endpoint | Description | Auth Required |
-|---|---|---|---|
-| `GET` | `/api/files?folderId={id}` | List files (filter by optional `folderId`) | Yes |
-| `GET` | `/api/files/{id}` | Get metadata for a specific file | Yes |
-| `GET` | `/api/files/{id}/stream` | Stream file binary (supports HTTP Range headers) | Yes |
-| `GET` | `/api/files/{id}/thumb` | Get image/video thumbnail binary | Yes |
-| `GET` | `/api/files/{id}/link` | Get direct streaming link | Yes |
-| `PATCH` | `/api/files/{id}` | Rename file or move to another folder | Yes |
-| `DELETE` | `/api/files/{id}` | Delete file metadata & delete messages from Telegram | Yes |
-| `POST` | `/api/files/download-zip` | Download multiple selected files as a ZIP archive | Yes |
-
-#### `PATCH /api/files/{id}`
-**Request Body:**
-```json
-{
-  "name": "new_filename.pdf",
-  "folder_id": "uuid-or-null"
-}
+{ "status": "ok" }
 ```
 
-#### `POST /api/files/download-zip`
-**Request Body:**
-```json
-{
-  "fileIds": ["uuid-1", "uuid-2"]
-}
+## Run with Docker
+
+With `.env` configured in the repository root:
+
+```powershell
+docker compose up --build
 ```
 
----
+Open <http://localhost>. The frontend container serves the SPA through Nginx and proxies `/api/` to the backend container. The backend receives root `.env` values through Compose's `env_file` setting.
 
-### 3. Folders API
+To stop containers:
 
-| Method | Endpoint | Description | Auth Required |
-|---|---|---|---|
-| `GET` | `/api/folders` | List all folders | Yes |
-| `POST` | `/api/folders` | Create a new folder | Yes |
-| `GET` | `/api/folders/{id}` | Get folder metadata | Yes |
-| `PATCH` | `/api/folders/{id}` | Rename folder | Yes |
-| `DELETE` | `/api/folders/{id}` | Recursively delete folder and its files | Yes |
-
-#### `POST /api/folders`
-**Request Body:**
-```json
-{
-  "name": "Documents",
-  "parent_id": null
-}
+```powershell
+docker compose down
 ```
 
----
+## How files move through the system
 
-### 4. Uploads API
+### Private upload
 
-Files larger than 45 MB are split by the client into ≤45 MB parts.
+1. The frontend checks for duplicate names/sizes in the selected folder with `POST /api/upload-check`.
+2. It divides the file into upload parts and sends each part to `POST /api/upload-chunk` as multipart form data.
+3. The backend uploads the bytes to the configured Telegram chat. Telegram returns a file ID, message ID, and, when available, thumbnail ID.
+4. The backend returns a signed, 30-minute upload receipt per part. The receipt is scoped to the private upload flow.
+5. The frontend sends the ordered receipts and final metadata to `POST /api/upload-finalize`.
+6. The backend verifies every receipt, order, scope, and declared total size, then inserts the file row in Supabase.
 
-| Method | Endpoint | Description | Auth Required |
-|---|---|---|---|
-| `POST` | `/api/upload-check` | Check upload eligibility & rate limit | Yes |
-| `POST` | `/api/upload-chunk` | Upload a single part (multipart/form-data) | Yes |
-| `POST` | `/api/upload-finalize` | Finalize upload & commit file row to database | Yes |
+Public share uploads use the equivalent `/api/shares/{token}/…` routes. Their receipts are scoped to that share token and the target folder must remain inside the shared folder tree.
 
-#### `POST /api/upload-chunk`
-- `multipart/form-data`:
-  - `file`: Blob / binary chunk
-  - `partIndex`: integer (0-based)
-  - `totalParts`: integer
+### Download, preview, and streaming
 
-#### `POST /api/upload-finalize`
-**Request Body:**
-```json
-{
-  "name": "backup.tar.gz",
-  "size": 120586240,
-  "mimeType": "application/gzip",
-  "folderId": "uuid-or-null",
-  "parts": [
-    { "partIndex": 0, "fileId": "BAADBAAD...", "size": 47185920 },
-    { "partIndex": 1, "fileId": "BAADBAAD...", "size": 47185920 },
-    { "partIndex": 2, "fileId": "BAADBAAD...", "size": 26214400 }
-  ]
-}
+The backend looks up the file's metadata in Supabase, resolves its Telegram part IDs, then relays the bytes to the browser. Single-part files have a direct fast path. Multi-part files are streamed sequentially; range requests are resolved against the matching part. This supports normal file downloads and browser previews without exposing the Telegram bot token.
+
+### Deletion
+
+Deleting a file attempts to delete each referenced Telegram message, then removes its metadata row. Folder deletion delegates to the database folder hierarchy; review the desired retention behavior before using destructive actions in production.
+
+## Data model
+
+| Entity | Key fields | Responsibility |
+| --- | --- | --- |
+| `files` | `filename`, `mime`, `size_bytes`, `kind`, `parts`, `thumb_file_id`, `folder_id`, `tags` | A logical file and the Telegram references needed to retrieve it. |
+| `folders` | `name`, `parent_id` | A nested directory tree. A null parent is the root. |
+| `folder_shares` | `folder_id`, `token`, `allow_upload`, `allow_download`, `expires_at`, `is_active` | A public capability link for a folder subtree. |
+
+`parts` is ordered metadata containing the Telegram file identifier, Telegram message identifier, part index, and part byte size. It is not a copy of the binary file.
+
+## API overview
+
+Unless labeled **Public**, endpoints require a valid private session supplied as the `tfv_session` cookie, a Bearer token, or a `t` query parameter. The cookie is issued after a successful passcode unlock and has a 15-minute lifetime.
+
+### Auth
+
+| Method | Route | Notes |
+| --- | --- | --- |
+| `GET` | `/api/status` | Health check. |
+| `POST` | `/api/unlock` | Accepts `{ "passcode": "…" }`; issues the session cookie. |
+| `POST` | `/api/lock` | Clears the session cookie. |
+| `GET` | `/api/whoami` | Returns Telegram chats found in bot updates when authenticated. |
+
+### Files and folders
+
+| Method | Route | Notes |
+| --- | --- | --- |
+| `GET` | `/api/files` | Supports `q`, `kind`, `sort`, and `folder_id`. |
+| `GET` | `/api/files/{id}` | File metadata. |
+| `PATCH` | `/api/files/{id}` | Updates `filename`, `folder_id`, and/or `tags`. |
+| `DELETE` | `/api/files/{id}` | Deletes Telegram messages best-effort, then metadata. |
+| `GET` | `/api/files/{id}/stream` | Relayed file bytes; add `?dl=1` to force download. |
+| `GET` | `/api/files/{id}/thumb` | Relayed thumbnail. |
+| `GET` | `/api/files/{id}/link` | Returns the same-origin download URL. |
+| `POST` | `/api/files/download-zip` | Streams a ZIP for selected files. |
+| `GET`, `POST` | `/api/folders` | List root/child folders or create one. |
+| `GET`, `PATCH`, `DELETE` | `/api/folders/{id}` | Read with breadcrumbs, rename, or delete. |
+
+### Private uploads and shares
+
+| Method | Route | Notes |
+| --- | --- | --- |
+| `POST` | `/api/upload-check` | Checks duplicate candidates. |
+| `POST` | `/api/upload-chunk` | Multipart part upload; expects `blob`, `filename`, `mime`, `index`, `totalParts`. |
+| `POST` | `/api/upload-finalize` | Persists verified upload receipts and metadata. |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/api/folders/{id}/share` | List, create/update, modify, or revoke folder shares. |
+| `GET` | `/api/shares/{token}` | **Public** shared-folder details and contents. |
+| `GET` | `/api/shares/{token}/files/{fileId}/stream` | **Public** if download is allowed. |
+| `GET` | `/api/shares/{token}/files/{fileId}/thumb` | **Public** if download is allowed. |
+| `POST` | `/api/shares/{token}/upload-check`, `/upload-chunk`, `/upload-finalize` | **Public** only when the share allows uploads. |
+| `POST` | `/api/shares/{token}/create-folder` | **Public** only when uploads are allowed. |
+| `POST` | `/api/shares/{token}/download-zip` | **Public** only when downloads are allowed. |
+
+See the request handling code in [`backend/src/main/java/com/vault/controller`](backend/src/main/java/com/vault/controller) for exact payload shapes and response objects.
+
+## Security notes
+
+- `APP_PASSCODE` is compared using a constant-time digest comparison.
+- Sessions and upload receipts use HMAC-SHA256 with `SESSION_SECRET`.
+- Upload receipts expire after 30 minutes and are bound to either the private upload scope or one share token.
+- Private session cookies are `HttpOnly`; `Secure` is enabled when the request is HTTPS (including `X-Forwarded-Proto: https`).
+- Supabase RLS migrations deny direct public access; only the backend should use the service-role key.
+- Share access is checked against active status, expiry, upload/download permission, and folder-tree membership.
+- Keep this service behind HTTPS in production. Treat public share URLs as bearer capabilities: anyone who has a valid URL gets the permissions attached to it.
+
+## Development and verification
+
+Useful root commands:
+
+```powershell
+npm run build:frontend
+npm run build:backend
 ```
 
----
+Run backend tests directly:
 
-### 5. Share Links API
-
-Allows sharing specific folders with public links, with optional upload permissions.
-
-| Method | Endpoint | Description | Auth Required |
-|---|---|---|---|
-| `GET` | `/api/folders/{id}/share` | Get existing share tokens for a folder | Yes |
-| `POST` | `/api/folders/{id}/share` | Create a new share token (`allow_upload: true/false`) | Yes |
-| `GET` | `/api/shares/{token}` | Public: access shared folder metadata & contents | Public (Token) |
-| `GET` | `/api/shares/{token}/files/{fileId}/stream` | Public: stream file within shared folder | Public (Token) |
-| `GET` | `/api/shares/{token}/files/{fileId}/thumb` | Public: get thumbnail within shared folder | Public (Token) |
-| `POST` | `/api/shares/{token}/download-zip` | Public: download shared folder contents as ZIP | Public (Token) |
-| `POST` | `/api/shares/{token}/upload-check` | Public (if upload allowed): check upload | Public (Token) |
-| `POST` | `/api/shares/{token}/upload-chunk` | Public (if upload allowed): upload chunk | Public (Token) |
-| `POST` | `/api/shares/{token}/upload-finalize` | Public (if upload allowed): finalize upload | Public (Token) |
-| `POST` | `/api/shares/{token}/create-folder` | Public (if upload allowed): create subfolder | Public (Token) |
-
----
-
-## 🔒 Security Model
-
-1. **HMAC-SHA256 Signed Sessions**:
-   Cookies are signed with `SESSION_SECRET` using HMAC-SHA256 (`timestamp.signature`). Verification uses `MessageDigest.isEqual()` constant-time checking to eliminate timing attack vectors.
-2. **In-Memory Rate Limiting**:
-   Sensitive endpoints (such as `upload-check`) implement token bucket rate limiting (20 requests / 10-second window per client IP) to block automated abuse.
-3. **Upload Security**:
-   - Single-chunk size enforcement (maximum 50 MB per Telegram Bot API limitation).
-   - Thumbnail upload MIME validation ensuring only safe image types (`image/jpeg`, `image/png`, `image/webp`) are accepted.
-4. **ZIP Slip Protection**:
-   Archive generation sanitizes entry names (`Path.normalize()`) and strips path traversal sequences (`../`, `..\`) to prevent directory traversal exploits.
-5. **Zero Secret Leakage**:
-   `TELEGRAM_BOT_TOKEN`, `SUPABASE_SERVICE_ROLE_KEY`, and `SESSION_SECRET` remain exclusively on the server side and are never delivered to the client browser.
-
----
-
-## 📁 Project Structure
-
-```
-telegram-cloud-drive/
-├── .env                              # Environment variables (gitignored)
-├── README.md                         # This comprehensive guide
-├── pom.xml / mvnw                    # Root Maven wrapper
-│
-├── backend/                          # Java Spring Boot 3 Application
-│   ├── pom.xml                       # Maven configuration & dependencies
-│   ├── mvnw / mvnw.cmd               # Maven wrapper scripts
-│   └── src/main/java/com/vault/
-│       ├── VaultApplication.java     # Spring Boot application entry point
-│       ├── config/
-│       │   ├── CorsConfig.java       # Cross-Origin Resource Sharing config
-│       │   └── DotenvConfig.java     # .env loader before Spring context
-│       ├── controller/
-│       │   ├── AuthController.java   # /api/status, unlock, lock, whoami
-│       │   ├── FileController.java   # /api/files CRUD, streaming, thumbnails, zip
-│       │   ├── FolderController.java # /api/folders CRUD
-│       │   └── ShareController.java  # /api/shares & upload endpoints
-│       ├── model/
-│       │   ├── FileRow.java          # File metadata model
-│       │   ├── FolderRow.java        # Folder model
-│       │   └── FolderShareRow.java   # Share link model
-│       └── service/
-│           ├── FilesDbService.java   # Supabase REST CRUD for files
-│           ├── FoldersDbService.java # Supabase REST CRUD for folders
-│           ├── SharesDbService.java  # Supabase REST CRUD for shares
-│           ├── GateService.java      # Cookie signing & timing-safe validation
-│           └── TelegramService.java  # Telegram Bot API upload/download client
-│
-└── frontend/                         # Modern React + Vite Single Page Application
-    ├── index.html                    # HTML entry point with SVG favicon
-    ├── package.json                  # Frontend dependencies & scripts
-    ├── vite.config.js                # Vite build config with /api proxy to 8080
-    ├── public/
-    │   ├── favicon.svg               # Vector SVG vault lock favicon
-    │   └── favicon.ico               # Legacy ICO favicon fallback
-    └── src/
-        ├── App.jsx                   # Main routing & unlock gate logic
-        ├── main.jsx                  # React DOM mount point
-        ├── index.css                 # Dark theme design system & animations
-        └── components/
-            ├── FileManager.jsx       # Grid/list browser, search, filters, actions
-            ├── FilePreview.jsx       # Inline audio/video/image/PDF preview modal
-            ├── FolderPicker.jsx      # Folder selection modal for moving items
-            ├── NewFolderDialog.jsx   # Create folder dialog
-            ├── ShareFolderDialog.jsx # Create & manage public share links
-            ├── SharedFolderView.jsx  # Public recipient view for shared folders
-            └── ConfirmDialog.jsx     # Destructive confirmation modal
+```powershell
+Set-Location backend
+.\mvnw.cmd test
 ```
 
----
+The current automated test suite covers upload-receipt signing, integrity checking, and scope binding. A full deployment verification should also upload, preview, download, delete, and share a small test file against a non-production Telegram chat and Supabase project.
 
-## ❓ Troubleshooting
+## Troubleshooting
 
-| Issue | Cause | Solution |
-|---|---|---|
-| **`TELEGRAM_BOT_TOKEN not set`** | Missing or misnamed key in `.env` | Verify `.env` is in the project root or configure system environment variables. |
-| **`400 Bad Request: chat not found`** | Wrong `TELEGRAM_CHAT_ID` or Bot not in group | Add the bot as Administrator in your group and ensure the Chat ID starts with `-100`. |
-| **Upload chunk fails at 50 MB** | Chunk size exceeds Telegram Bot API limit | Ensure client chunks are split to 45 MB or less (default client uses 45 MB). |
-| **Session expires immediately** | Secret modified or invalid clock | Ensure `SESSION_SECRET` is static. Make sure your server and computer clocks are synchronized. |
-| **CORS errors in browser** | Mismatched frontend origin | Ensure `ALLOWED_ORIGIN` in `.env` matches your frontend host (`http://localhost:5173`). |
-| **Supabase 401 Unauthorized** | Wrong key used | Ensure you are using `SUPABASE_SERVICE_ROLE_KEY` (service role), **not** the `anon` public key. |
+| Symptom | Likely cause | Resolution |
+| --- | --- | --- |
+| Unlock always returns `401` | `APP_PASSCODE` missing or different from the entered value | Set `APP_PASSCODE` in root `.env`, restart the backend, and try again. |
+| Backend reports `SESSION_SECRET` is not set | `.env` was not loaded or has an empty secret | Set a non-empty `SESSION_SECRET`; run from `backend/` or use the root script. |
+| Telegram returns `chat not found` or `forbidden` | Wrong `TELEGRAM_CHAT_ID` or insufficient bot permissions | Recheck the numeric chat ID and make the bot an administrator. |
+| Supabase requests fail with authorization errors | Incorrect URL/key or migrations not applied | Use the project URL and service-role key; apply all migrations. |
+| Browser cannot reach `/api` locally | Backend is not running on 8080 | Start `npm run dev:backend`; Vite expects `http://localhost:8080`. |
+| Upload finalization says the receipt is invalid | Receipt expired, was altered, or belongs to another share/session scope | Retry the upload from the start; do not reuse receipt values. |
+| Public link returns `403` | Link expired, was revoked, or lacks the requested permission | Update/recreate the share from the private drive. |
 
----
+## License
 
-## 📄 License
-
-This project is open-source under the [MIT License](LICENSE).
-Feel free to fork, customize, and self-host!
+No license file is currently included in this repository. Add an explicit license before distributing or accepting external contributions.
