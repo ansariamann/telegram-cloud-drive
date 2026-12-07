@@ -24,7 +24,7 @@ export function FilePreview({ fileId, onClose }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  const { data, isLoading } = useQuery({
+  const { data: file, isLoading, isError } = useQuery({
     queryKey: ["file", fileId],
     queryFn: async () => {
       const res = await vaultFetch(`/api/files/${fileId}`);
@@ -35,14 +35,14 @@ export function FilePreview({ fileId, onClose }) {
 
   // Fetch folder breadcrumbs if file is in a folder
   const folderQuery = useQuery({
-    queryKey: ["folder-breadcrumbs", data?.file?.folder_id],
+    queryKey: ["folder-breadcrumbs", file?.folder_id],
     queryFn: async () => {
-      if (!data?.file?.folder_id) return null;
-      const res = await vaultFetch(`/api/folders/${data.file.folder_id}`);
+      if (!file?.folder_id) return null;
+      const res = await vaultFetch(`/api/folders/${file.folder_id}`);
       if (!res.ok) return null;
       return await res.json();
     },
-    enabled: !!data?.file?.folder_id,
+    enabled: !!file?.folder_id,
   });
 
   const rename = useMutation({
@@ -108,16 +108,18 @@ export function FilePreview({ fileId, onClose }) {
           >
             <X className="h-4 w-4" />
           </button>
-          {isLoading || !data ? (
+          {isLoading ? (
             <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+          ) : isError || !file ? (
+            <p role="alert">Unable to load file details. Close the preview and try again.</p>
           ) : (
-            <PreviewBody file={data.file} />
+            <PreviewBody key={file.id} file={file} />
           )}
         </div>
 
         {/* Sidebar */}
         <aside className="w-full md:w-80 border-t md:border-t-0 md:border-l border-border bg-card/80 backdrop-blur p-5 overflow-y-auto">
-          {data && (
+          {file && (
             <>
               <div className="mb-4">
                 {renaming ? (
@@ -140,11 +142,11 @@ export function FilePreview({ fileId, onClose }) {
                 ) : (
                   <div className="flex items-start gap-1.5 group">
                     <h2 className="text-base font-semibold break-all flex-1">
-                      {data.file.filename}
+                      {file.filename}
                     </h2>
                     <button
                       onClick={() => {
-                        setNewName(data.file.filename);
+                        setNewName(file.filename);
                         setRenaming(true);
                       }}
                       className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-foreground p-1 cursor-pointer"
@@ -155,15 +157,15 @@ export function FilePreview({ fileId, onClose }) {
                   </div>
                 )}
                 <p className="text-xs text-muted-foreground mt-1 uppercase tracking-wider">
-                  {data.file.kind}
+                  {file.kind}
                 </p>
               </div>
 
               <dl className="space-y-3 text-xs">
-                <Row label="Size" value={formatBytes(Number(data.file.size_bytes))} />
-                <Row label="MIME" value={data.file.mime} mono />
-                <Row label="Added" value={new Date(data.file.created_at).toLocaleString()} />
-                <Row label="Parts" value={String(data.file.parts?.length ?? 1)} />
+                <Row label="Size" value={formatBytes(Number(file.size_bytes))} />
+                <Row label="MIME" value={file.mime} mono />
+                <Row label="Added" value={new Date(file.created_at).toLocaleString()} />
+                <Row label="Parts" value={String(file.parts?.length ?? 1)} />
                 <div className="flex justify-between gap-3">
                   <dt className="text-muted-foreground">Location</dt>
                   <dd className="text-right break-all flex items-center gap-1">
@@ -212,14 +214,14 @@ export function FilePreview({ fileId, onClose }) {
       <FolderPicker
         open={moveOpen}
         onOpenChange={setMoveOpen}
-        currentFolderId={data?.file?.folder_id ?? null}
+        currentFolderId={file?.folder_id ?? null}
         onSelect={(folderId) => moveMutation.mutate(folderId)}
       />
 
       <ConfirmDialog
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
-        title={`Delete "${data?.file?.filename ?? ""}"?`}
+        title={`Delete "${file?.filename ?? ""}"?`}
         description="This will permanently remove the file from Telegram and cannot be undone."
         confirmLabel="Delete"
         destructive
@@ -239,11 +241,14 @@ function Row({ label, value, mono }) {
 }
 
 function PreviewBody({ file }) {
+  const [imageFailed, setImageFailed] = useState(false);
   const preview = inlineMediaKind(file.mime);
   const src = vaultUrl(`/api/files/${file.id}/stream`);
   if (preview === "image") {
+    if (imageFailed) return <p role="alert">This image could not be displayed. Use Download to open the file.</p>;
     return (
       <img
+        onError={() => setImageFailed(true)}
         src={src}
         alt={file.filename}
         className="max-h-full max-w-full object-contain rounded-md"
