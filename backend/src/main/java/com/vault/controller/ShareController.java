@@ -846,15 +846,20 @@ public class ShareController {
             boolean allowDuplicate = Boolean.TRUE.equals(body.get("allow_duplicate"));
 
             List<UploadReceiptService.ReceiptClaims> claims = new ArrayList<>();
-            for (Object rawPart : rawParts) {
-                if (!(rawPart instanceof Map<?, ?> part) || !(part.get("receipt") instanceof String receipt)) {
-                    return invalidUploadReceiptResponse();
+            List<Integer> invalidParts = new ArrayList<>();
+            for (int i = 0; i < rawParts.size(); i++) {
+                Object rawPart = rawParts.get(i);
+                UploadReceiptService.ReceiptClaims verified = null;
+                if (rawPart instanceof Map<?, ?> part && part.get("receipt") instanceof String receipt) {
+                    verified = uploadReceipts.verify(receipt, uploadScope);
                 }
-                UploadReceiptService.ReceiptClaims verified = uploadReceipts.verify(receipt, uploadScope);
-                if (verified == null) {
-                    return invalidUploadReceiptResponse();
-                }
-                claims.add(verified);
+                if (verified == null) invalidParts.add(i);
+                else claims.add(verified);
+            }
+            if (!invalidParts.isEmpty()) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "error", "UPLOAD_RECEIPT_INVALID", "invalidParts", invalidParts,
+                        "message", "Upload receipt is invalid or expired"));
             }
             claims.sort(Comparator.comparingInt(UploadReceiptService.ReceiptClaims::index));
             long verifiedSize = 0;
@@ -869,19 +874,6 @@ public class ShareController {
                 return ResponseEntity.badRequest().body(Map.of("error", "upload parts do not match declared size"));
             }
 
-            // Duplicate check
-            if (!allowDuplicate) {
-                boolean folderIsNull = folderId == null || folderId.equals("null");
-                FileRow duplicate = filesDb.findDuplicateFile(filename, size, folderIsNull ? null : folderId, folderIsNull);
-                if (duplicate != null) {
-                    return ResponseEntity.status(409).body(Map.of(
-                            "error", "DUPLICATE_FILE",
-                            "message", "A file named \"" + filename + "\" (" + size + " bytes) already exists",
-                            "existingFile", duplicate
-                    ));
-                }
-            }
-
             List<FileRow.FilePart> fileParts = claims.stream().map(claim -> FileRow.FilePart.builder()
                     .index(claim.index())
                     .fileId(claim.fileId())
@@ -889,6 +881,22 @@ public class ShareController {
                     .size(claim.size())
                     .build()
             ).toList();
+
+            // Duplicate check
+            if (!allowDuplicate) {
+                boolean folderIsNull = folderId == null || folderId.equals("null");
+                FileRow duplicate = filesDb.findDuplicateFile(filename, size, folderIsNull ? null : folderId, folderIsNull);
+                if (duplicate != null) {
+                    if (fileParts.equals(duplicate.getParts())) {
+                        return ResponseEntity.ok(Map.of("file", duplicate));
+                    }
+                    return ResponseEntity.status(409).body(Map.of(
+                            "error", "DUPLICATE_FILE",
+                            "message", "A file named \"" + filename + "\" (" + size + " bytes) already exists",
+                            "existingFile", duplicate
+                    ));
+                }
+            }
 
             Map<String, Object> row = new HashMap<>();
             row.put("filename", filename);
@@ -906,12 +914,6 @@ public class ShareController {
             log.error("doFinalize error", e);
             return ResponseEntity.status(500).body(Map.of("error", e.getMessage()));
         }
-    }
-
-    private ResponseEntity<?> invalidUploadReceiptResponse() {
-        return ResponseEntity.badRequest().body(Map.of(
-                "error", "UPLOAD_RECEIPT_INVALID",
-                "message", "Upload receipt is invalid or expired"));
     }
 
     private boolean isFolderInShareTree(String folderId, String rootFolderId) {

@@ -6,7 +6,9 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, } from "@/components/ui/dialog";
 import { Checkbox } from "@/components/ui/checkbox";
 import { toast } from "sonner";
-import { uploadFileShared, DuplicateFileError } from "@/lib/upload-shared";
+import { createUploadCheckpoint } from "@/lib/upload";
+import { createUploadQueue } from "@/lib/upload-policy";
+import { uploadFileShared } from "@/lib/upload-shared";
 const KIND_FILTERS = [
     { key: "all", label: "All", Icon: LayoutGrid },
     { key: "image", label: "Photos", Icon: ImageIcon },
@@ -39,6 +41,7 @@ export function SharedFolderView({ token }) {
     const [creatingFolder, setCreatingFolder] = useState(false);
     // Upload state
     const [uploads, setUploads] = useState([]);
+    const [uploadQueue] = useState(() => createUploadQueue(1));
     const [isDragging, setIsDragging] = useState(false);
     const fileInputRef = useRef(null);
     const fetchFolder = useCallback(async (folderId, activeSort = sortKey, activeKind = selectedKind) => {
@@ -115,6 +118,26 @@ export function SharedFolderView({ token }) {
             setCreatingFolder(false);
         }
     };
+    const scheduleUpload = useCallback((item) => {
+        if (uploadQueue.has(item.id)) return;
+        const update = changes => setUploads(rows => rows.map(row => row.id === item.id ? { ...row, ...changes } : row));
+        update({ error: undefined, queued: true });
+        return uploadQueue.enqueue(item.id, async () => {
+            update({ queued: false });
+            try {
+                await uploadFileShared(item.token, item.file, progress => update({ progress }),
+                    item.targetFolderId, item.controller.signal, item.checkpoint);
+                update({ done: true });
+                toast.success(`Uploaded "${item.file.name}"`);
+                fetchFolder(currentFolderId);
+            } catch (err) {
+                const message = err instanceof Error ? err.message : "Upload failed";
+                update({ error: message });
+                toast.error(message);
+            }
+        });
+    }, [uploadQueue, currentFolderId, fetchFolder]);
+
     // Handle uploading files
     const handleFiles = useCallback(async (fileList) => {
         if (!data?.permissions.allow_upload) {
@@ -128,7 +151,9 @@ export function SharedFolderView({ token }) {
         const newUploads = filesToAdd.map((file) => ({
             id: `${file.name}-${file.size}-${Date.now()}-${Math.random()}`,
             file,
+            token,
             targetFolderId,
+            checkpoint: createUploadCheckpoint(file, targetFolderId, false),
             progress: {
                 loaded: 0,
                 total: file.size,
@@ -140,32 +165,8 @@ export function SharedFolderView({ token }) {
             controller: new AbortController(),
         }));
         setUploads((prev) => [...newUploads, ...prev]);
-        // Upload files sequentially
-        for (const item of newUploads) {
-            try {
-                await uploadFileShared(token, item.file, (progress) => {
-                    setUploads((prev) => prev.map((u) => (u.id === item.id ? { ...u, progress } : u)));
-                }, targetFolderId, item.controller.signal);
-                setUploads((prev) => prev.map((u) => (u.id === item.id ? { ...u, done: true } : u)));
-                toast.success(`Uploaded "${item.file.name}"`);
-                fetchFolder(currentFolderId);
-            }
-            catch (err) {
-                if (err instanceof DuplicateFileError) {
-                    setUploads((prev) => prev.map((u) => (u.id === item.id ? { ...u, error: err.message } : u)));
-                    toast.error(err.message);
-                }
-                else if (err instanceof Error && err.name === "AbortError") {
-                    setUploads((prev) => prev.filter((u) => u.id !== item.id));
-                }
-                else {
-                    const msg = err instanceof Error ? err.message : "Upload failed";
-                    setUploads((prev) => prev.map((u) => (u.id === item.id ? { ...u, error: msg } : u)));
-                    toast.error(`Upload error: ${msg}`);
-                }
-            }
-        }
-    }, [data?.permissions.allow_upload, data?.rootFolder.id, currentFolderId, fetchFolder, token]);
+        await Promise.all(newUploads.map(scheduleUpload));
+    }, [data?.permissions.allow_upload, data?.rootFolder.id, currentFolderId, scheduleUpload, token]);
     // Drag and drop listeners
     const onDragOver = (e) => {
         e.preventDefault();
@@ -783,8 +784,9 @@ export function SharedFolderView({ token }) {
                       <CheckCircle2 className="h-3.5 w-3.5"/> Done
                     </span>) : u.error ? (<span className="text-destructive flex items-center gap-1 shrink-0" title={u.error}>
                       <AlertCircle className="h-3.5 w-3.5"/> Failed
+                      <button onClick={() => scheduleUpload(u)} className="ml-1 text-primary hover:underline" aria-label={`Retry ${u.file.name}`}>Retry</button>
                     </span>) : (<span className="text-muted-foreground tabular-nums shrink-0">
-                      {Math.round((u.progress.loaded / (u.progress.total || 1)) * 100)}%
+                      {u.queued ? "Queued" : `${Math.round((u.progress.loaded / (u.progress.total || 1)) * 100)}%`}
                     </span>)}
                 </div>
 

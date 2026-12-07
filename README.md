@@ -216,11 +216,28 @@ docker compose up --build
 
 Open <http://localhost>. The frontend container serves the SPA through Nginx and proxies `/api/` to the backend container. The backend receives root `.env` values through Compose's `env_file` setting.
 
-To stop containers:
+To stop the local containers:
 
 ```powershell
 docker compose down
 ```
+
+### HTTPS on amanvault.duckdns.org
+
+On this EC2 deployment, the host Nginx service uses the existing Let's Encrypt certificate. Its site configuration is stored in `deploy/amanvault.nginx.conf` and installed at `/etc/nginx/conf.d/telegram-vault.conf`. Keep the DuckDNS hostname pointed at the instance and allow inbound TCP ports 80 and 443. With Docker Compose 2.24.4 or later, use the deployment override when updating production:
+
+```sh
+docker-compose -f docker-compose.yml -f docker-compose.https.yml up -d --build
+```
+
+The EC2 checkout also links `docker-compose.override.yml` to `docker-compose.https.yml` so ordinary Compose commands there pick up the production settings. The host Nginx redirects HTTP to HTTPS and forwards HTTPS requests to the frontend on `127.0.0.1:8300`. The backend is reachable only over the Docker network. The `nginx.service` and `certbot-renew.timer` systemd units should both be enabled on the host.
+
+```sh
+curl -I http://amanvault.duckdns.org/
+curl --fail https://amanvault.duckdns.org/api/status
+```
+
+The first request should redirect to HTTPS. The second should return `{"status":"ok"}`.
 
 ## How files move through the system
 

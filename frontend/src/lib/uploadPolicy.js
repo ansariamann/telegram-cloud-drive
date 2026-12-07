@@ -44,3 +44,35 @@ export function waitForUploadRetry(ms, signal) {
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
+
+// New batches and manual retries share the same worker limit.
+export function createUploadQueue(concurrency) {
+  const scheduled = new Set();
+  const pending = [];
+  let active = 0;
+
+  async function run({ id, task, resolve, reject }) {
+    active++;
+    try {
+      resolve(await task());
+    } catch (error) {
+      reject(error);
+    } finally {
+      active--;
+      scheduled.delete(id);
+      if (pending.length) run(pending.shift());
+    }
+  }
+  return {
+    has: id => scheduled.has(id),
+    enqueue(id, task) {
+      if (scheduled.has(id)) return;
+      scheduled.add(id);
+      return new Promise((resolve, reject) => {
+        const job = { id, task, resolve, reject };
+        if (active < concurrency) run(job);
+        else pending.push(job);
+      });
+    },
+  };
+}

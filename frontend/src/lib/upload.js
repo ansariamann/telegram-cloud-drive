@@ -15,69 +15,53 @@ export class DuplicateFileError extends Error {
   }
 }
 
-// ─── SessionStorage chunk cache ───────────────────────────────────────────────
-
-function chunkCacheKey(file, partIndex) {
-  return `upload_chunk:v2:${file.name}:${file.size}:${file.lastModified}:${partIndex}`;
-}
-
-function getCachedChunk(file, partIndex) {
-  try {
-    const raw = sessionStorage.getItem(chunkCacheKey(file, partIndex));
-    if (!raw) return null;
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-function setCachedChunk(file, partIndex, part) {
-  try {
-    sessionStorage.setItem(chunkCacheKey(file, partIndex), JSON.stringify(part));
-  } catch {
-    // sessionStorage full — non-critical
-  }
-}
-
-function clearChunkCache(file, totalParts) {
-  try {
-    for (let i = 0; i < totalParts; i++) {
-      sessionStorage.removeItem(chunkCacheKey(file, i));
+// Keep confirmed parts with the tray entry even if browser storage is unavailable.
+export function createUploadCheckpoint(file, folderId, persist = true) {
+  const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+  const parts = Array(totalParts).fill(null);
+  const key = 'upload:v3:' + JSON.stringify([
+    folderId ?? null, file.webkitRelativePath || file.name, file.size, file.lastModified,
+  ]);
+  function save(index, receipt) {
+    parts[index] = receipt;
+    if (persist) {
+      try {
+        if (receipt) sessionStorage.setItem(key + ':' + index, receipt);
+        else sessionStorage.removeItem(key + ':' + index);
+      } catch { /* The in-memory checkpoint remains usable. */ }
     }
-    sessionStorage.removeItem(finalizeCacheKey(file));
-  } catch {
-    // non-critical
   }
-}
-
-function finalizeCacheKey(file) {
-  return `upload_finalize:v2:${file.name}:${file.size}:${file.lastModified}`;
-}
-
-function cacheFinalizeData(file, data) {
-  try {
-    sessionStorage.setItem(finalizeCacheKey(file), JSON.stringify(data));
-  } catch {
-    // non-critical
+  if (persist) {
+    try {
+      for (let i = 0; i < totalParts; i++) {
+        parts[i] = sessionStorage.getItem(key + ':' + i);
+      }
+      // Older finalize checkpoints also record their destination.
+      if (parts.every(part => !part)) {
+        const legacyKey = `upload_finalize:v2:${file.name}:${file.size}:${file.lastModified}`;
+        const saved = JSON.parse(sessionStorage.getItem(legacyKey));
+        if (saved && (saved.folder_id ?? null) === (folderId ?? null)
+            && saved.parts?.length === totalParts && saved.parts.every(p => typeof p.receipt === 'string')) {
+          saved.parts.forEach((p, i) => save(i, p.receipt));
+          sessionStorage.removeItem(legacyKey);
+        }
+      }
+    } catch { /* The in-memory checkpoint remains usable. */ }
   }
+  return {
+    parts, save,
+    clear: () => parts.forEach((_, i) => save(i, null)),
+    get confirmedBytes() {
+      return parts.reduce((sum, receipt, i) =>
+        sum + (receipt ? Math.min(CHUNK_SIZE, file.size - i * CHUNK_SIZE) : 0), 0);
+    },
+  };
 }
 
-function getCachedFinalizeData(file) {
-  try {
-    const raw = sessionStorage.getItem(finalizeCacheKey(file));
-    if (!raw) return null;
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-// ─── XHR upload chunk ─────────────────────────────────────────────────────────
-
-function uploadChunkXHR(form, signal, onBytesSent, onBytesDone) {
+function uploadChunkXHR(url, form, signal, onBytesSent, onBytesDone) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload-chunk');
+    xhr.open('POST', url);
     xhr.timeout = UPLOAD_REQUEST_TIMEOUT_MS;
     xhr.withCredentials = true;
 
@@ -136,10 +120,10 @@ function uploadChunkXHR(form, signal, onBytesSent, onBytesDone) {
   });
 }
 
-async function uploadChunk(form, signal, partLabel, onBytesSent, onBytesDone) {
+async function uploadChunk(url, form, signal, partLabel, onBytesSent, onBytesDone) {
   if (signal?.aborted) throw new Error('Upload cancelled');
   try {
-    return await uploadChunkXHR(form, signal, onBytesSent, onBytesDone);
+    return await uploadChunkXHR(url, form, signal, onBytesSent, onBytesDone);
   } catch (error) {
     if (error instanceof Error && error.name === 'AbortError') throw error;
     const message = error instanceof Error ? error.message : String(error);
@@ -149,7 +133,7 @@ async function uploadChunk(form, signal, partLabel, onBytesSent, onBytesDone) {
 
 // ─── Finalize ────────────────────────────────────────────────────────────────
 
-async function finalizeUpload(data, signal) {
+async function finalizeUpload(url, data, signal) {
   if (signal?.aborted) throw new Error('Upload cancelled');
   const timeoutController = new AbortController();
   const timeout = window.setTimeout(
@@ -161,7 +145,7 @@ async function finalizeUpload(data, signal) {
 
   let fin;
   try {
-    fin = await fetch('/api/upload-finalize', {
+    fin = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       credentials: 'include',
@@ -185,6 +169,7 @@ async function finalizeUpload(data, signal) {
     const errText = await fin.text().catch(() => '');
     let isDuplicate = fin.status === 409;
     let invalidReceipt = false;
+    let invalidParts;
     let msg = `Finalize failed: ${fin.status}${errText ? ` — ${errText}` : ''}`;
     try {
       const parsed = JSON.parse(errText);
@@ -193,6 +178,7 @@ async function finalizeUpload(data, signal) {
         msg = parsed.message || `File "${data.filename}" already exists in this folder`;
       } else if (parsed.error === 'UPLOAD_RECEIPT_INVALID') {
         invalidReceipt = true;
+        invalidParts = parsed.invalidParts;
         msg = parsed.message || 'Upload receipt is invalid or expired';
       }
     } catch {
@@ -201,6 +187,7 @@ async function finalizeUpload(data, signal) {
     if (invalidReceipt) {
       const error = new Error(msg);
       error.code = 'UPLOAD_RECEIPT_INVALID';
+      error.invalidParts = invalidParts;
       throw error;
     }
     if (isDuplicate) throw new DuplicateFileError(msg);
@@ -213,110 +200,73 @@ async function finalizeUpload(data, signal) {
 
 // ─── Main upload function ─────────────────────────────────────────────────────
 
-async function uploadFileOnce(file, onProgress, folderId, signal, retryInvalidReceipt = true) {
-  const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-  const parts = [];
+export async function uploadFile(file, onProgress, folderId, signal,
+    checkpoint = createUploadCheckpoint(file, folderId), apiBase = '/api') {
+  const { parts } = checkpoint;
+  const totalParts = parts.length;
+  for (let pass = 0; ; pass++) {
+    let baseLoaded = checkpoint.confirmedBytes;
+    for (let i = 0; i < totalParts; i++) {
+      if (signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError');
+      if (parts[i]) continue;
 
-  // Check if we have cached finalize data
-  const cachedFinalize = getCachedFinalizeData(file);
-  if (cachedFinalize) {
+      const start = i * CHUNK_SIZE;
+      const end = Math.min(start + CHUNK_SIZE, file.size);
+      const chunkSize = end - start;
+      const slice = file.slice(start, end);
+
+      const form = new FormData();
+      form.set('blob', slice, file.name);
+      form.set('filename', file.name);
+      form.set('mime', file.type || 'application/octet-stream');
+      form.set('index', String(i));
+      form.set('totalParts', String(totalParts));
+
+      const capturedBase = baseLoaded;
+      onProgress({ loaded: baseLoaded, total: file.size, partIndex: i + 1, totalParts, phase: 'uploading' });
+
+      const data = await uploadChunk(
+        `${apiBase}/upload-chunk`, form,
+        signal,
+        `Part ${i + 1}/${totalParts}`,
+        (sent) => {
+          onProgress({ loaded: capturedBase + Math.min(sent, chunkSize), total: file.size, partIndex: i + 1, totalParts, phase: 'uploading' });
+        },
+        () => {
+          onProgress({ loaded: capturedBase + chunkSize, total: file.size, partIndex: i + 1, totalParts, phase: 'processing' });
+        },
+      );
+
+      if (typeof data?.receipt !== 'string' || !data.receipt || data.index !== i || data.size !== chunkSize) {
+        throw new Error(`Invalid confirmation for part ${i + 1}`);
+      }
+      checkpoint.save(i, data.receipt);
+      baseLoaded += chunkSize;
+
+      onProgress({ loaded: baseLoaded, total: file.size, partIndex: i + 1, totalParts, phase: i + 1 === totalParts ? 'processing' : 'uploading' });
+    }
+
+    const data = {
+      filename: file.name,
+      mime: file.type || 'application/octet-stream',
+      size: file.size,
+      parts: parts.map(receipt => ({ receipt })),
+      folder_id: folderId ?? null,
+    };
     onProgress({ loaded: file.size, total: file.size, partIndex: totalParts, totalParts, phase: 'finalizing' });
     try {
-      const result = await finalizeUpload({ ...cachedFinalize, folder_id: folderId ?? null }, signal);
-      clearChunkCache(file, totalParts);
+      const result = await finalizeUpload(`${apiBase}/upload-finalize`, data, signal);
+      checkpoint.clear();
       return result;
-    } catch (err) {
-      if (err?.code !== 'UPLOAD_RECEIPT_INVALID') throw err;
-      clearChunkCache(file, totalParts);
+    } catch (error) {
+      if (error.code !== 'UPLOAD_RECEIPT_INVALID') throw error;
+      if (Array.isArray(error.invalidParts) && error.invalidParts.length
+          && error.invalidParts.every(i => Number.isInteger(i) && i >= 0 && i < totalParts)) {
+        error.invalidParts.forEach(i => checkpoint.save(i, null));
+      } else {
+        checkpoint.clear();
+      }
+      if (pass > 0) throw error;
     }
   }
-
-  let baseLoaded = 0;
-
-  for (let i = 0; i < totalParts; i++) {
-    if (signal?.aborted) throw new Error('Upload cancelled');
-
-    const cached = getCachedChunk(file, i);
-    if (cached) {
-      parts.push(cached);
-      const chunkSize = Math.min(CHUNK_SIZE, file.size - i * CHUNK_SIZE);
-      baseLoaded += chunkSize;
-      onProgress({ loaded: baseLoaded, total: file.size, partIndex: i + 1, totalParts, phase: i + 1 === totalParts ? 'processing' : 'uploading' });
-      continue;
-    }
-
-    const start = i * CHUNK_SIZE;
-    const end = Math.min(start + CHUNK_SIZE, file.size);
-    const chunkSize = end - start;
-    const slice = file.slice(start, end);
-
-    const form = new FormData();
-    form.set('blob', slice, file.name);
-    form.set('filename', file.name);
-    form.set('mime', file.type || 'application/octet-stream');
-    form.set('index', String(i));
-    form.set('totalParts', String(totalParts));
-
-    const capturedBase = baseLoaded;
-
-    const data = await uploadChunk(
-      form,
-      signal,
-      `Part ${i + 1}/${totalParts}`,
-      (sent) => {
-        onProgress({ loaded: capturedBase + sent, total: file.size, partIndex: i + 1, totalParts, phase: 'uploading' });
-      },
-      () => {
-        onProgress({ loaded: capturedBase + chunkSize, total: file.size, partIndex: i + 1, totalParts, phase: 'processing' });
-      },
-    );
-
-    setCachedChunk(file, i, data);
-    parts.push(data);
-    baseLoaded += chunkSize;
-
-    onProgress({ loaded: baseLoaded, total: file.size, partIndex: i + 1, totalParts, phase: i + 1 === totalParts ? 'processing' : 'uploading' });
-  }
-
-  const finalizeData = {
-    filename: file.name,
-    mime: file.type || 'application/octet-stream',
-    size: file.size,
-    parts: parts.map(({ receipt }) => ({ receipt })),
-    folder_id: folderId ?? null,
-  };
-
-  cacheFinalizeData(file, finalizeData);
-
-  onProgress({ loaded: file.size, total: file.size, partIndex: totalParts, totalParts, phase: 'finalizing' });
-
-  try {
-    const result = await finalizeUpload(finalizeData, signal);
-    clearChunkCache(file, totalParts);
-    return result;
-  } catch (err) {
-    if (err?.code === 'UPLOAD_RECEIPT_INVALID' && retryInvalidReceipt) {
-      clearChunkCache(file, totalParts);
-      return uploadFileOnce(file, onProgress, folderId, signal, false);
-    }
-    throw err;
-  }
-}
-
-export async function uploadFile(file, onProgress, folderId, signal) {
-  if (signal?.aborted) throw new Error('Upload cancelled');
-  return uploadFileOnce(file, onProgress, folderId, signal);
-}
-
-export async function retryFinalizeOnly(file, folderId, signal) {
-  const cached = getCachedFinalizeData(file);
-  if (!cached) return null;
-  const totalParts = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-  const result = await finalizeUpload({ ...cached, folder_id: folderId ?? null }, signal);
-  clearChunkCache(file, totalParts);
-  return result;
-}
-
-export function hasRecoverableUpload(file) {
-  return getCachedFinalizeData(file) !== null;
 }

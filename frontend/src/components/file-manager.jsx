@@ -7,14 +7,14 @@ import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Checkbox } from "@/components/ui/checkbox";
 import { formatBytes, formatDate } from "@/lib/format";
-import { uploadFile, hasRecoverableUpload } from "@/lib/upload";
+import { uploadFile, createUploadCheckpoint } from "@/lib/upload";
 import {
   readDroppedItems,
   hasDirectoryEntry,
   filesFromWebkitDirectory,
   prepareFolderUpload,
 } from "@/lib/folderTraversal";
-import { MAX_AUTOMATIC_UPLOAD_RETRIES, splitBatchDuplicates, waitForUploadRetry, } from "@/lib/upload-policy";
+import { MAX_AUTOMATIC_UPLOAD_RETRIES, createUploadQueue, waitForUploadRetry, } from "@/lib/upload-policy";
 import { FilePreview } from "@/components/file-preview";
 import { NewFolderDialog } from "@/components/new-folder-dialog";
 import { FolderPicker } from "@/components/folder-picker";
@@ -74,23 +74,6 @@ function generateId() {
 }
 // ---------- concurrent upload pool ----------
 const UPLOAD_CONCURRENCY = 3;
-async function runPool(tasks, concurrency) {
-  const results = new Array(tasks.length);
-  let nextIdx = 0;
-  async function worker() {
-    while (nextIdx < tasks.length) {
-      const idx = nextIdx++;
-      try {
-        results[idx] = { status: "fulfilled", value: await tasks[idx]() };
-      }
-      catch (e) {
-        results[idx] = { status: "rejected", reason: e };
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(concurrency, tasks.length) }, worker));
-  return results;
-}
 // ---------- Date grouping ----------
 function getDateGroupLabel(iso) {
   const d = new Date(iso);
@@ -149,6 +132,7 @@ export function FileManager() {
   const [view, setView] = useState("grid");
   const [previewId, setPreviewId] = useState(null);
   const [uploads, setUploads] = useState([]);
+  const [uploadQueue] = useState(() => createUploadQueue(UPLOAD_CONCURRENCY));
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
   // Folder state
@@ -425,6 +409,41 @@ export function FileManager() {
       setFolderDownloading(null);
     }
   }, []);
+  const scheduleUpload = useCallback((item) => {
+    const { id, file, folderId, controller, checkpoint } = item;
+    if (uploadQueue.has(id)) return;
+    const update = changes => setUploads(rows => rows.map(row => row.id === id ? { ...row, ...changes } : row));
+    update({ status: "queued", error: undefined });
+    return uploadQueue.enqueue(id, async () => {
+      for (let attempt = 0; ; attempt++) {
+        if (controller.signal.aborted) return;
+        update({ status: "active" });
+        try {
+          await uploadFile(file, progress => update({ progress }), folderId, controller.signal, checkpoint);
+          update({ status: "done" });
+          toast.success(`Uploaded ${file.name}`);
+          qc.invalidateQueries({ queryKey: ["files"] });
+          qc.invalidateQueries({ queryKey: ["folders"] });
+          setTimeout(() => setUploads(rows => rows.filter(row => row.id !== id)), 2500);
+          return;
+        } catch (err) {
+          if (controller.signal.aborted) return;
+          const message = err instanceof Error ? err.message : "Upload failed";
+          if (err?.name === "DuplicateFileError" || attempt >= MAX_AUTOMATIC_UPLOAD_RETRIES) {
+            update({ status: "failed", error: message });
+            toast.error(`${file.name}: ${message}`);
+            return;
+          }
+          update({ status: "retrying" });
+          try {
+            await waitForUploadRetry(1500, controller.signal);
+          } catch {
+            return;
+          }
+        }
+      }
+    });
+  }, [qc, toast, uploadQueue]);
   // Concurrent upload pool (supports single files or files destined for subfolders)
   const startUpload = useCallback(async (filesToUpload) => {
     // Normalize input: each item is { file: File, folderId: string | null }
@@ -451,13 +470,13 @@ export function FileManager() {
         duplicates.push(item);
       } else {
         seen.add(key);
-        uniqueItems.push(item);
+        uniqueItems.push({ ...item, checkpoint: createUploadCheckpoint(item.file, item.folderId) });
       }
     }
 
-    const recoverable = uniqueItems.filter((item) => hasRecoverableUpload(item.file));
-    const candidates = uniqueItems.filter((item) => !hasRecoverableUpload(item.file));
-    let nonDuplicates = [...recoverable];
+    const recoverable = uniqueItems.filter((item) => item.checkpoint.parts.every(Boolean));
+    const candidates = uniqueItems.filter((item) => !item.checkpoint.parts.every(Boolean));
+    const nonDuplicates = [...recoverable];
 
     if (candidates.length > 0) {
       // Group candidates by target folder_id for server check
@@ -486,8 +505,8 @@ export function FileManager() {
           nonDuplicates.push(...folderCandidates.filter((_, index) => !duplicateIndexes.has(index)));
         } catch (error) {
           const message = error instanceof Error ? error.message : "Could not check for duplicates";
+          nonDuplicates.push(...folderCandidates.map(item => ({ ...item, error: message })));
           toast.error(message);
-          return;
         }
       }
     }
@@ -508,8 +527,8 @@ export function FileManager() {
     const sortedItems = [...nonDuplicates].sort((a, b) => a.file.lastModified - b.file.lastModified);
     const items = sortedItems.map((item) => ({
       id: generateId(),
-      file: item.file,
-      folderId: item.folderId,
+      ...item,
+      status: item.error ? "failed" : "queued",
       progress: null,
       controller: new AbortController(),
     }));
@@ -517,47 +536,8 @@ export function FileManager() {
     // Register all files in state immediately so user sees complete bulk queue
     setUploads((prev) => [...prev, ...items]);
 
-    const tasks = items.map((item) => async () => {
-      const { id: uploadId, file, folderId: targetFolderId, controller } = item;
-      for (let attempt = 0; attempt <= MAX_AUTOMATIC_UPLOAD_RETRIES; attempt++) {
-        try {
-          await uploadFile(file, (p) => {
-            setUploads((u) => u.map((x) => (x.id === uploadId ? { ...x, progress: p } : x)));
-          }, targetFolderId, controller.signal);
-          setUploads((u) => u.map((x) => (x.id === uploadId ? { ...x, done: true, error: undefined, retrying: undefined } : x)));
-          toast.success(`Uploaded ${file.name}`);
-          qc.invalidateQueries({ queryKey: ["files"] });
-          qc.invalidateQueries({ queryKey: ["folders"] });
-          setTimeout(() => setUploads((u) => u.filter((x) => x.id !== uploadId)), 2500);
-          return;
-        }
-        catch (err) {
-          const isDuplicate = err instanceof Error && (err.name === "DuplicateFileError" || err.message.includes("already exists"));
-          const message = err instanceof Error ? err.message : "Upload failed";
-          if (message === "Upload cancelled" || controller.signal.aborted) {
-            setUploads((u) => u.filter((x) => x.id !== uploadId));
-            return;
-          }
-          if (isDuplicate || attempt === MAX_AUTOMATIC_UPLOAD_RETRIES) {
-            setUploads((u) => u.map((x) => (x.id === uploadId ? { ...x, error: message, retrying: undefined } : x)));
-            toast.error(`${file.name}: ${message}`);
-            return;
-          }
-          // One automatic retry. Further attempts are always user initiated.
-          setUploads((u) => u.map((x) => (x.id === uploadId ? { ...x, error: message, retrying: attempt + 1 } : x)));
-          try {
-            await waitForUploadRetry(1500, controller.signal);
-          }
-          catch {
-            setUploads((u) => u.filter((x) => x.id !== uploadId));
-            return;
-          }
-          setUploads((u) => u.map((x) => (x.id === uploadId ? { ...x, error: undefined } : x)));
-        }
-      }
-    });
-    await runPool(tasks, UPLOAD_CONCURRENCY);
-  }, [qc, currentFolderId, toast]);
+    await Promise.all(items.filter(item => !item.error).map(scheduleUpload));
+  }, [currentFolderId, scheduleUpload, toast]);
 
   // Handle folder files: creates necessary server folders and uploads files into them
   const handleFolderFilesUpload = useCallback(async (items) => {
@@ -578,27 +558,11 @@ export function FileManager() {
     }
   }, [currentFolderId, qc, startUpload, toast]);
 
-  const cancelUpload = useCallback((uploadId) => {
-    setUploads((u) => {
-      const entry = u.find((x) => x.id === uploadId);
-      entry?.controller.abort();
-      return u.filter((x) => x.id !== uploadId);
-    });
+  const cancelUpload = useCallback((item) => {
+    item.controller.abort();
+    item.checkpoint.clear();
+    setUploads(rows => rows.filter(row => row.id !== item.id));
   }, []);
-  const retryUpload = useCallback((entry) => {
-    setUploads((u) => u.filter((x) => x.id !== entry.id));
-    startUpload([{ file: entry.file, folderId: entry.folderId }]);
-  }, [startUpload]);
-  const retryAllFailed = useCallback(() => {
-    setUploads((prev) => {
-      const failed = prev.filter((u) => !!u.error);
-      if (failed.length === 0)
-        return prev;
-      const failedFiles = failed.map((u) => ({ file: u.file, folderId: u.folderId }));
-      setTimeout(() => startUpload(failedFiles), 50);
-      return prev.filter((u) => !u.error);
-    });
-  }, [startUpload]);
   // drag & drop overlay
   const [dragActive, setDragActive] = useState(false);
   useEffect(() => {
@@ -657,7 +621,7 @@ export function FileManager() {
   const allSelected = allFileIds.length > 0 && allFileIds.every((id) => selectedIds.has(id));
   // Date-grouped files for gallery view
   const dateGroups = useMemo(() => groupFilesByDate(files), [files]);
-  const failedUploads = useMemo(() => uploads.filter((u) => !!u.error), [uploads]);
+  const failedUploads = useMemo(() => uploads.filter(u => u.status === "failed"), [uploads]);
   const canGoBack = breadcrumbs.length > 0 || currentFolderId !== null;
   return (<div className="min-h-screen bg-background text-foreground">
     {/* Premium Dynamic Notification Pill */}
@@ -980,28 +944,30 @@ export function FileManager() {
           `}>
       <div className="px-4 py-3 border-b border-border/50 bg-muted/40 flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <Upload className={`h-4 w-4 text-primary ${uploads.some(u => !u.done && !u.error) ? 'animate-bounce' : ''}`} />
+          <Upload className={`h-4 w-4 text-primary ${uploads.some(u => u.status === "active") ? 'animate-bounce' : ''}`} />
           <span className="font-semibold text-sm text-foreground">
             File Uploads
           </span>
           <span className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-primary/10 text-primary">
-            {uploads.filter((u) => !u.done && !u.error).length} active
+            {uploads.filter(u => u.status === "active").length} active
           </span>
         </div>
         <div className="flex items-center gap-1.5">
-          {failedUploads.length > 0 && (<button onClick={retryAllFailed} className="text-xs text-amber-500 hover:text-amber-400 font-medium flex items-center gap-1 transition-colors px-2 py-0.5 rounded-md hover:bg-amber-500/10 border border-amber-500/20" aria-label="Retry all failed uploads" title="Retry all failed uploads in bulk">
+          {failedUploads.length > 0 && (<button onClick={() => failedUploads.forEach(scheduleUpload)} className="text-xs text-amber-500 hover:text-amber-400 font-medium flex items-center gap-1 transition-colors px-2 py-0.5 rounded-md hover:bg-amber-500/10 border border-amber-500/20" aria-label="Retry all failed uploads" title="Retry all failed uploads in bulk">
             <RotateCcw className="h-3 w-3" />
             <span>Retry Failed ({failedUploads.length})</span>
           </button>)}
-          <button onClick={() => setUploads((u) => u.filter((x) => !x.done && !x.error))} className="text-xs text-muted-foreground hover:text-foreground font-medium transition-colors" aria-label="Clear finished uploads">
+          <button onClick={() => setUploads((u) => u.filter(x => x.status !== "done"))} className="text-xs text-muted-foreground hover:text-foreground font-medium transition-colors" aria-label="Clear finished uploads">
             Clear Completed
           </button>
         </div>
       </div>
       <ul className="max-h-80 overflow-y-auto divide-y divide-border/40">
         {uploads.map((u) => {
-          const pct = u.progress ? Math.round((u.progress.loaded / u.progress.total) * 100) : 0;
-          const phase = u.progress?.phase ?? 'uploading';
+          const done = u.status === "done";
+          const loaded = u.status === "active" ? u.progress?.loaded ?? 0 : u.checkpoint.confirmedBytes;
+          const pct = u.file.size ? Math.round(loaded / u.file.size * 100) : 0;
+          const phase = u.status === 'active' ? u.progress?.phase ?? 'uploading' : u.status;
           const isWaiting = phase === 'processing' || phase === 'finalizing';
           const kind = getFileKind(u.file.type);
           const FileIconComponent = kindIcon(kind);
@@ -1009,7 +975,7 @@ export function FileManager() {
             <div className="flex items-start gap-3">
               <div className={`p-2 rounded-xl shrink-0 ${u.error
                 ? 'bg-destructive/10 text-destructive'
-                : u.done
+                : done
                   ? 'bg-emerald-500/10 text-emerald-500'
                   : 'bg-primary/5 text-primary'}`}>
                 <FileIconComponent className="h-4 w-4" />
@@ -1027,19 +993,19 @@ export function FileManager() {
 
                 {/* Progress bar line */}
                 <div className="mt-2.5 flex items-center gap-2">
-                  <Progress value={u.done ? 100 : pct} className={`h-1.5 flex-1 transition-all ${u.error
+                  <Progress value={done ? 100 : pct} className={`h-1.5 flex-1 transition-all ${u.error
                     ? "[&>div]:bg-destructive bg-destructive/20"
-                    : u.done
+                    : done
                       ? "[&>div]:bg-emerald-500 bg-emerald-500/20"
                       : isWaiting
                         ? "[&>div]:bg-primary/80"
                         : ""}`} />
                   <span className={`tabular-nums text-xs font-semibold w-10 text-right shrink-0 ${u.error
                     ? "text-destructive"
-                    : u.done
+                    : done
                       ? "text-emerald-500"
                       : "text-muted-foreground"}`}>
-                    {u.error ? "Failed" : u.done ? "100%" : `${pct}%`}
+                    {u.error ? "Failed" : done ? "100%" : `${pct}%`}
                   </span>
                 </div>
 
@@ -1048,11 +1014,13 @@ export function FileManager() {
                   <div className="flex items-center gap-1.5 text-xs">
                     {u.error ? (<span className="text-destructive flex items-center gap-1">
                       <AlertCircle className="h-3 w-3 shrink-0" />
-                      <span title={u.error}>{hasRecoverableUpload(u.file) ? 'Connection failed (Recoverable)' : u.error.length > 28 ? `${u.error.slice(0, 28)}...` : u.error}</span>
-                    </span>) : u.done ? (<span className="text-emerald-500 flex items-center gap-1">
+                      <span title={u.error}>{u.error.length > 28 ? `${u.error.slice(0, 28)}...` : u.error}</span>
+                    </span>) : done ? (<span className="text-emerald-500 flex items-center gap-1">
                       <CheckCircle2 className="h-3 w-3 shrink-0" />
                       <span>Complete</span>
                     </span>) : (<span className="text-muted-foreground flex items-center gap-1">
+                      {phase === 'queued' && <span>Queued</span>}
+                      {phase === 'retrying' && <span>Waiting to retry...</span>}
                       {phase === 'processing' && (<>
                         <Loader2 className="h-3 w-3 animate-spin text-primary shrink-0" />
                         <span className="text-primary font-medium animate-pulse">Processing...</span>
@@ -1062,22 +1030,20 @@ export function FileManager() {
                         <span className="text-primary font-medium animate-pulse">Saving to library...</span>
                       </>)}
                       {phase === 'uploading' && (<>
-                        {!u.progress ? (<span className="text-muted-foreground/80">Queued in batch...</span>) : u.progress.totalParts > 1 ? (<span>Part {u.progress.partIndex} of {u.progress.totalParts}</span>) : (<span>Uploading...</span>)}
+                        {u.progress?.totalParts > 1 ? (<span>Part {u.progress.partIndex} of {u.progress.totalParts}</span>) : (<span>Uploading...</span>)}
                       </>)}
                     </span>)}
                   </div>
 
                   <div className="flex items-center gap-1">
-                    {u.retrying ? (<span className="text-[10px] font-bold text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded shrink-0">
-                      Retrying {u.retrying}/{MAX_AUTOMATIC_UPLOAD_RETRIES}
-                    </span>) : u.error ? (<>
-                      {hasRecoverableUpload(u.file) && (<span className="text-[10px] font-bold text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded shrink-0">
-                        Cached
-                      </span>)}
-                      <button onClick={() => retryUpload(u)} className="p-1 rounded-md text-muted-foreground hover:text-primary hover:bg-muted transition-colors" aria-label="Retry upload" title="Retry Upload">
+                    {u.error ? (<>
+                      <button onClick={() => scheduleUpload(u)} className="p-1 rounded-md text-muted-foreground hover:text-primary hover:bg-muted transition-colors" aria-label="Retry upload" title="Retry Upload">
                         <RotateCcw className="h-3.5 w-3.5" />
                       </button>
-                    </>) : !u.done ? (<button onClick={() => cancelUpload(u.id)} className="p-1 rounded-md text-muted-foreground hover:text-destructive hover:bg-muted transition-colors" aria-label="Cancel upload" title="Cancel Upload">
+                      <button onClick={() => cancelUpload(u)} className="p-1 rounded-md text-muted-foreground hover:text-destructive" aria-label="Dismiss failed upload" title="Dismiss">
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </>) : u.status !== "done" ? (<button onClick={() => cancelUpload(u)} className="p-1 rounded-md text-muted-foreground hover:text-destructive hover:bg-muted transition-colors" aria-label="Cancel upload" title="Cancel Upload">
                       <X className="h-3.5 w-3.5" />
                     </button>) : null}
                   </div>

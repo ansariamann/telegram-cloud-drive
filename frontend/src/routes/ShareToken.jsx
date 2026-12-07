@@ -9,5 +9,5 @@ export function ShareTokenPage() {
     document.title = "Shared Folder | Vault";
   }, []);
 
-  return <SharedFolderView token={token} />;
+  return <SharedFolderView key={token} token={token} />;
 }
