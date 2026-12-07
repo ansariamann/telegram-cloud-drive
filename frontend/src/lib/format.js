@@ -29,3 +29,14 @@ export function formatDate(iso) {
 export function kindIconName(kind) {
   return kind;
 }
+
+const inlineMediaTypes = new Set([
+  "image/jpeg", "image/png", "image/gif", "image/webp",
+  "audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4", "audio/webm",
+  "video/ogg", "video/mp4", "video/webm",
+]);
+
+export function inlineMediaKind(mime) {
+  const type = mime?.toLowerCase();
+  return inlineMediaTypes.has(type) ? type.split("/")[0] : null;
+}

@@ -42,11 +42,16 @@ public class AuthController {
             HttpServletResponse response) {
 
         String passcode = body.getOrDefault("passcode", "");
-        if (!gateService.verifyPasscode(passcode)) {
+        GateService.Login login = gateService.unlock(request.getRemoteAddr(), passcode);
+        if (login.retryAfterSeconds() > 0) {
+            return ResponseEntity.status(429).header("Retry-After", Long.toString(login.retryAfterSeconds()))
+                    .body(Map.of("error", "Too many attempts. Try again shortly."));
+        }
+        if (login.session() == null) {
             return ResponseEntity.status(401).body(Map.of("error", "wrong passcode"));
         }
 
-        String session = gateService.issueSession();
+        String session = login.session();
         boolean secure = isSecure(request);
 
         Cookie cookie = new Cookie(gateService.cookieName(), session);
@@ -54,8 +59,7 @@ public class AuthController {
         cookie.setSecure(secure);
         cookie.setPath("/");
         cookie.setMaxAge((int) gateService.maxAgeSeconds());
-        if (secure) cookie.setAttribute("SameSite", "None");
-        else cookie.setAttribute("SameSite", "Lax");
+        cookie.setAttribute("SameSite", "Lax");
         response.addCookie(cookie);
 
         return ResponseEntity.ok(Map.of("ok", true));
@@ -63,6 +67,7 @@ public class AuthController {
 
     @PostMapping("/lock")
     public ResponseEntity<?> lock(HttpServletRequest request, HttpServletResponse response) {
+        gateService.revoke(getSessionIdentity(request));
         boolean secure = isSecure(request);
 
         Cookie cookie = new Cookie(gateService.cookieName(), "");
@@ -117,9 +122,6 @@ public class AuthController {
             String token = auth.substring(7).trim();
             if (gateService.isValidSession(token)) return token;
         }
-        // Check ?t= query param
-        String t = request.getParameter("t");
-        if (t != null && gateService.isValidSession(t)) return t;
         return null;
     }
 

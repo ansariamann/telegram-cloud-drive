@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { Folder, FolderPlus, Upload, Download, Search, LayoutGrid, List, Eye, FileText, Image as ImageIcon, Film, Music, Archive, File as FileIcon, X, Loader2, CheckCircle2, AlertCircle, Clock, ShieldCheck, ShieldAlert, ArrowDownToLine, RefreshCw, ChevronRight, ChevronLeft, Home, CheckSquare, Square, ArrowUpDown, } from "lucide-react";
-import { formatBytes, formatDate } from "@/lib/format";
+import { inlineMediaKind, formatBytes, formatDate } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, } from "@/components/ui/dialog";
@@ -864,6 +864,7 @@ function FileGridCard({ file, token, isSelected, hasSelection, allowDownload, on
     </div>);
 }
 function SharedPreviewModal({ file, files, token, allowDownload, onSelectFile, onClose, onDownload, }) {
+    const preview = inlineMediaKind(file.mime);
     const streamUrl = `/api/shares/${token}/files/${file.id}/stream`;
     const currentIndex = files.findIndex((f) => f.id === file.id);
     const hasPrev = currentIndex > 0;
@@ -907,11 +908,11 @@ function SharedPreviewModal({ file, files, token, allowDownload, onSelectFile, o
             </button>)}
 
           <div className="w-full h-full flex items-center justify-center overflow-auto p-2">
-            {file.kind === "image" ? (<img src={streamUrl} alt={file.filename} className="max-h-full max-w-full object-contain rounded-lg shadow-lg"/>) : file.kind === "video" ? (<video src={streamUrl} controls autoPlay className="max-h-full max-w-full rounded-lg bg-black shadow-lg"/>) : file.kind === "audio" ? (<div className="w-full max-w-md p-6 rounded-2xl border border-border bg-card shadow-xl text-center">
+            {preview === "image" ? (<img src={streamUrl} alt={file.filename} className="max-h-full max-w-full object-contain rounded-lg shadow-lg"/>) : preview === "video" ? (<video src={streamUrl} controls autoPlay className="max-h-full max-w-full rounded-lg bg-black shadow-lg"/>) : preview === "audio" ? (<div className="w-full max-w-md p-6 rounded-2xl border border-border bg-card shadow-xl text-center">
                 <Music className="h-16 w-16 mx-auto text-primary mb-4"/>
                 <p className="font-semibold text-foreground mb-4 truncate">{file.filename}</p>
                 <audio src={streamUrl} controls className="w-full"/>
-              </div>) : file.kind === "pdf" ? (<iframe src={streamUrl} title={file.filename} className="w-full h-full min-h-[70vh] rounded-lg bg-white border border-border shadow-lg"/>) : (<div className="text-center p-8 rounded-2xl bg-card border border-border shadow-md">
+              </div>) : (<div className="text-center p-8 rounded-2xl bg-card border border-border shadow-md">
                 <FileKindIcon kind={file.kind} className="h-20 w-20 mx-auto text-muted-foreground mb-4"/>
                 <p className="text-base font-semibold text-foreground">{file.filename}</p>
                 <p className="text-sm text-muted-foreground mt-1">

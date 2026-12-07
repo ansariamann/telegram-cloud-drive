@@ -7,15 +7,12 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
@@ -109,22 +106,14 @@ public class FileController {
         String rangeHeader = request.getHeader("Range");
         long totalSize = file.getSizeBytes();
 
-        // Content-Disposition
-        String safeAscii = file.getFilename().replaceAll("[\"\\\\]", "_").replaceAll("[^\\x20-\\x7E]", "_");
-        String encoded = URLEncoder.encode(file.getFilename(), StandardCharsets.UTF_8);
-        String dispositionType = request.getParameter("dl") != null ? "attachment" : "inline";
-        String disposition = dispositionType + "; filename=\"" + safeAscii + "\"; filename*=UTF-8''" + encoded;
+        FileResponseHeaders.apply(file, request.getParameter("dl") != null, telegram, response);
 
         // Simple single-part, no Range: fast-path
         if (rangeHeader == null && file.getParts().size() == 1) {
             try {
                 InputStream stream = telegram.fetchTelegramFile(file.getParts().get(0).getFileId(), null);
-                response.setContentType(file.getMime() != null ? file.getMime() : "application/octet-stream");
                 response.setContentLengthLong(totalSize);
-                response.setHeader("Content-Disposition", disposition);
-                response.setHeader("Cache-Control", "private, no-transform, max-age=600");
                 response.setHeader("Accept-Ranges", "bytes");
-                response.setHeader("X-Content-Type-Options", "nosniff");
                 copyStream(stream, response.getOutputStream());
                 return;
             } catch (Exception e) {
@@ -166,10 +155,8 @@ public class FileController {
                         InputStream stream = telegram.fetchTelegramFile(part.getFileId(), partRange);
                         long length = end - start + 1;
                         response.setStatus(206);
-                        response.setContentType(file.getMime() != null ? file.getMime() : "application/octet-stream");
                         response.setContentLengthLong(length);
                         response.setHeader("Content-Range", "bytes " + start + "-" + end + "/" + totalSize);
-                        response.setHeader("Content-Disposition", disposition);
                         response.setHeader("Accept-Ranges", "bytes");
                         copyStream(stream, response.getOutputStream());
                         return;
@@ -184,11 +171,8 @@ public class FileController {
             response.sendError(416);
         } else {
             // Stream all parts sequentially
-            response.setContentType(file.getMime() != null ? file.getMime() : "application/octet-stream");
             response.setContentLengthLong(totalSize);
-            response.setHeader("Content-Disposition", disposition);
             response.setHeader("Accept-Ranges", "bytes");
-            response.setHeader("Cache-Control", "private, no-transform, max-age=600");
             OutputStream out = response.getOutputStream();
             for (FileRow.FilePart part : parts) {
                 try {
@@ -221,8 +205,8 @@ public class FileController {
                 return;
             }
             InputStream stream = telegram.fetchTelegramFile(file.getThumbFileId(), null);
+            FileResponseHeaders.isolate(response);
             response.setContentType("image/jpeg");
-            response.setHeader("Cache-Control", "private, max-age=3600");
             copyStream(stream, response.getOutputStream());
         } catch (Exception e) {
             log.error("thumb error", e);

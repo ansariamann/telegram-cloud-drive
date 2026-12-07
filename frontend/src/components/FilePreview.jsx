@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X, Download, Pencil, Trash2, Loader2, Check, FolderInput } from "lucide-react";
-import { formatBytes } from "@/lib/format";
+import { inlineMediaKind, formatBytes } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { FolderPicker } from "@/components/FolderPicker";
@@ -239,8 +239,9 @@ function Row({ label, value, mono }) {
 }
 
 function PreviewBody({ file }) {
+  const preview = inlineMediaKind(file.mime);
   const src = vaultUrl(`/api/files/${file.id}/stream`);
-  if (file.kind === "image") {
+  if (preview === "image") {
     return (
       <img
         src={src}
@@ -249,24 +250,15 @@ function PreviewBody({ file }) {
       />
     );
   }
-  if (file.kind === "video") {
+  if (preview === "video") {
     return <video src={src} controls className="max-h-full max-w-full rounded-md bg-black" />;
   }
-  if (file.kind === "audio") {
+  if (preview === "audio") {
     return (
       <div className="w-full max-w-md">
         <audio src={src} controls className="w-full" />
         <p className="mt-3 text-center text-sm text-muted-foreground truncate">{file.filename}</p>
       </div>
-    );
-  }
-  if (file.kind === "pdf") {
-    return (
-      <iframe
-        src={src}
-        title={file.filename}
-        className="w-full h-full min-h-[70vh] rounded-md bg-white"
-      />
     );
   }
   return (

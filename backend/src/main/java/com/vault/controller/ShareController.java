@@ -15,6 +15,8 @@ import org.springframework.web.multipart.MultipartFile;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.http.HttpRequest.BodyPublisher;
+import java.net.http.HttpRequest.BodyPublishers;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
@@ -259,16 +261,16 @@ public class ShareController {
             @RequestParam(value = "totalParts", defaultValue = "1") int totalParts,
             HttpServletRequest request) {
 
-        if (!auth.isUnlocked(request)) return ResponseEntity.status(401).body(Map.of("error", "locked"));
+        String session = auth.getSessionIdentity(request);
+        if (session == null) return ResponseEntity.status(401).body(Map.of("error", "locked"));
         try {
-            byte[] bytes = blob.getBytes();
             boolean forceDocument = totalParts > 1;
             String partName = totalParts > 1 ? filename + ".part" + String.format("%04d", index) : filename;
             String caption = totalParts > 1 ? filename + " (part " + (index + 1) + "/" + totalParts + ")" : filename;
 
-            Map<String, Object> telegramResult = sendFileToTelegram(bytes, partName, mime, caption, forceDocument);
-            String scope = "session:" + auth.getSessionIdentity(request);
-            return ResponseEntity.ok(uploadReceiptResponse(telegramResult, index, bytes.length, scope));
+            Map<String, Object> telegramResult = sendFileToTelegram(blob, partName, mime, caption, forceDocument);
+            String scope = "session:" + session;
+            return ResponseEntity.ok(uploadReceiptResponse(telegramResult, index, blob.getSize(), scope));
         } catch (Exception e) {
             log.error("uploadChunk error", e);
             return ResponseEntity.status(502).body(Map.of("error", e.getMessage()));
@@ -280,8 +282,9 @@ public class ShareController {
             @RequestBody Map<String, Object> body,
             HttpServletRequest request) {
 
-        if (!auth.isUnlocked(request)) return ResponseEntity.status(401).body(Map.of("error", "locked"));
-        return doFinalize(body, "session:" + auth.getSessionIdentity(request));
+        String session = auth.getSessionIdentity(request);
+        if (session == null) return ResponseEntity.status(401).body(Map.of("error", "locked"));
+        return doFinalize(body, "session:" + session);
     }
 
     // ─── Share token endpoints ────────────────────────────────────────────────
@@ -374,11 +377,8 @@ public class ShareController {
                     .sorted(Comparator.comparingInt(FileRow.FilePart::getIndex))
                     .toList();
 
-            response.setContentType(file.getMime() != null ? file.getMime() : "application/octet-stream");
+            FileResponseHeaders.apply(file, request.getParameter("dl") != null, telegram, response);
             response.setContentLengthLong(file.getSizeBytes());
-            String dl = request.getParameter("dl");
-            String disposition = (dl != null ? "attachment" : "inline") + "; filename=\"" + file.getFilename() + "\"";
-            response.setHeader("Content-Disposition", disposition);
 
             try (OutputStream out = response.getOutputStream()) {
                 for (FileRow.FilePart part : parts) {
@@ -415,8 +415,8 @@ public class ShareController {
                 return;
             }
             InputStream stream = telegram.fetchTelegramFile(file.getThumbFileId(), null);
+            FileResponseHeaders.isolate(response);
             response.setContentType("image/jpeg");
-            response.setHeader("Cache-Control", "private, max-age=3600");
             copyStream(stream, response.getOutputStream());
         } catch (Exception e) {
             response.sendError(502, e.getMessage());
@@ -487,13 +487,12 @@ public class ShareController {
             FolderShareRow share = sharesDb.validateShareToken(token);
             if (share == null || !share.isAllowUpload()) return ResponseEntity.status(403).body(Map.of("error", "not allowed"));
 
-            byte[] bytes = blob.getBytes();
             boolean forceDocument = totalParts > 1;
             String partName = totalParts > 1 ? filename + ".part" + String.format("%04d", index) : filename;
             String caption = totalParts > 1 ? filename + " (part " + (index + 1) + "/" + totalParts + ")" : filename;
 
-            Map<String, Object> telegramResult = sendFileToTelegram(bytes, partName, mime, caption, forceDocument);
-            return ResponseEntity.ok(uploadReceiptResponse(telegramResult, index, bytes.length, "share:" + token));
+            Map<String, Object> telegramResult = sendFileToTelegram(blob, partName, mime, caption, forceDocument);
+            return ResponseEntity.ok(uploadReceiptResponse(telegramResult, index, blob.getSize(), "share:" + token));
         } catch (Exception e) {
             return ResponseEntity.status(502).body(Map.of("error", e.getMessage()));
         }
@@ -644,7 +643,7 @@ public class ShareController {
             .build();
     private static final int UPLOAD_MAX_RETRIES = 3;
 
-    private Map<String, Object> sendFileToTelegram(byte[] bytes, String filename, String mime,
+    private Map<String, Object> sendFileToTelegram(MultipartFile blob, String filename, String mime,
                                                      String caption, boolean forceDocument)
             throws IOException, InterruptedException {
 
@@ -663,14 +662,14 @@ public class ShareController {
 
         IOException lastErr = null;
         for (int attempt = 0; attempt < UPLOAD_MAX_RETRIES; attempt++) {
-            String boundary = "----VaultBoundary" + System.nanoTime();
-            byte[] body = buildMultipart(boundary, chatId, caption, fieldName, filename, mime, bytes);
+            String boundary = "vault-" + UUID.randomUUID();
+            var body = buildMultipart(boundary, chatId, caption, fieldName, filename, mime, blob);
 
             java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder()
                     .uri(java.net.URI.create(url))
                     .timeout(java.time.Duration.ofSeconds(120))
                     .header("Content-Type", "multipart/form-data; boundary=" + boundary)
-                    .POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(body))
+                    .POST(body)
                     .build();
 
             try {
@@ -760,37 +759,27 @@ public class ShareController {
         return "sendDocument";
     }
 
-    private byte[] buildMultipart(String boundary, String chatId, String caption,
-                                   String fieldName, String filename, String mime, byte[] bytes)
-            throws IOException {
-
-        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
-        String CRLF = "\r\n";
-        String dash = "--";
-
-        // chat_id
-        baos.write((dash + boundary + CRLF).getBytes());
-        baos.write(("Content-Disposition: form-data; name=\"chat_id\"" + CRLF + CRLF).getBytes());
-        baos.write((chatId + CRLF).getBytes());
-
-        // caption
-        if (caption != null) {
-            baos.write((dash + boundary + CRLF).getBytes());
-            baos.write(("Content-Disposition: form-data; name=\"caption\"" + CRLF + CRLF).getBytes());
-            baos.write((caption + CRLF).getBytes());
+    static BodyPublisher buildMultipart(String boundary, String chatId, String caption, String fieldName,
+                                        String filename, String mime, MultipartFile blob) {
+        String safeName = filename.replaceAll("[\\p{Cntrl}\"\\\\]", "_");
+        String safeMime = mime != null && mime.matches("[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+")
+                ? mime : "application/octet-stream";
+        String prefix = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n" + chatId
+                + "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n" + caption
+                + "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + fieldName
+                + "\"; filename=\"" + safeName + "\"\r\nContent-Type: " + safeMime + "\r\n\r\n";
+        BodyPublisher file = BodyPublishers.noBody();
+        if (blob.getSize() > 0) {
+            file = BodyPublishers.fromPublisher(BodyPublishers.ofInputStream(() -> {
+                try {
+                    return blob.getInputStream();
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }), blob.getSize());
         }
-
-        // file blob
-        baos.write((dash + boundary + CRLF).getBytes());
-        baos.write(("Content-Disposition: form-data; name=\"" + fieldName + "\"; filename=\"" + filename + "\"" + CRLF).getBytes());
-        baos.write(("Content-Type: " + mime + CRLF + CRLF).getBytes());
-        baos.write(bytes);
-        baos.write(CRLF.getBytes());
-
-        // closing boundary
-        baos.write((dash + boundary + dash + CRLF).getBytes());
-
-        return baos.toByteArray();
+        return BodyPublishers.concat(BodyPublishers.ofString(prefix), file,
+                BodyPublishers.ofString("\r\n--" + boundary + "--\r\n"));
     }
 
     private Map<String, Object> uploadReceiptResponse(

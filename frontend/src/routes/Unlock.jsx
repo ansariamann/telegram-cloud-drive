@@ -29,7 +29,12 @@ export function Unlock() {
         body: JSON.stringify({ passcode }),
       });
       if (!res.ok) {
-        setError("Incorrect passcode");
+        if (res.status === 429) {
+          const seconds = Number(res.headers.get("Retry-After"));
+          setError(seconds > 0 ? `Too many attempts. Try again in ${seconds} seconds.` : "Too many attempts. Try again shortly.");
+        } else {
+          setError(res.status === 401 ? "Incorrect passcode" : "Unable to unlock the vault. Please try again.");
+        }
         return;
       }
       await qc.invalidateQueries({ queryKey: ["unlock-status"] });

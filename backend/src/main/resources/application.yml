@@ -2,7 +2,7 @@ server:
   port: 8080
   # Allow large chunks + multipart overhead
   tomcat:
-    max-http-form-post-size: 100MB
+    max-http-form-post-size: 20MB
 
 spring:
   application:
@@ -12,8 +12,9 @@ spring:
   servlet:
     multipart:
       enabled: true
-      max-file-size: 100MB     # generous limit for chunks/files
-      max-request-size: 100MB  # whole request limit
+      file-size-threshold: 0
+      max-file-size: 19MB
+      max-request-size: 20MB
 
 # All sensitive config comes from environment variables / .env file
 # TELEGRAM_BOT_TOKEN=

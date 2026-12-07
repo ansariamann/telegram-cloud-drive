@@ -49,7 +49,7 @@ flowchart TB
     end
 
     subgraph api[Spring Boot API :8080]
-        auth[AuthController<br/>passcode + signed 15-minute session]
+        auth[AuthController<br/>passcode + revocable 15-minute session]
         files[FileController<br/>files, streams, thumbnails, ZIPs]
         folders[FolderController<br/>folder CRUD + breadcrumbs]
         shares[ShareController<br/>shares, uploads, upload receipts]
@@ -149,7 +149,7 @@ Set the following variables in `.env`. Keep this file private; it is intentional
 | `TELEGRAM_BOT_TOKEN` | Yes | Bot token issued by BotFather. |
 | `TELEGRAM_CHAT_ID` | Yes | Numeric ID of the storage chat/channel, usually beginning with `-100`. |
 | `APP_PASSCODE` | Yes | Passcode required to unlock the private drive. |
-| `SESSION_SECRET` | Yes | Random secret used to sign sessions and upload receipts. |
+| `SESSION_SECRET` | Yes | Random secret used to sign upload receipts. |
 | `FILE_URL_SIGNING_SECRET` | No, currently unused by this backend | Reserved in the template for compatibility/future URL-signing work. |
 | `SUPABASE_PROJECT_ID`, `SUPABASE_PUBLISHABLE_KEY`, `VITE_*` | No, currently unused by this frontend/backend path | Optional project metadata values retained in the template. Do not expose service-role credentials through `VITE_*`. |
 
@@ -254,6 +254,8 @@ Public share uploads use the equivalent `/api/shares/{token}/…` routes. Their 
 
 ### Download, preview, and streaming
 
+Inline previews use a media allowlist, file signatures, and a sandboxed response. PDFs, SVGs, HTML, and unknown formats download as attachments. The upload limit is 19 MiB per chunk, with four simultaneous multipart requests per backend.
+
 The backend looks up the file's metadata in Supabase, resolves its Telegram part IDs, then relays the bytes to the browser. Single-part files have a direct fast path. Multi-part files are streamed sequentially; range requests are resolved against the matching part. This supports normal file downloads and browser previews without exposing the Telegram bot token.
 
 ### Deletion
@@ -272,7 +274,7 @@ Deleting a file attempts to delete each referenced Telegram message, then remove
 
 ## API overview
 
-Unless labeled **Public**, endpoints require a valid private session supplied as the `tfv_session` cookie, a Bearer token, or a `t` query parameter. The cookie is issued after a successful passcode unlock and has a 15-minute lifetime.
+Unless labeled **Public**, endpoints require a valid private session supplied as the `tfv_session` cookie or a Bearer token. The cookie is issued after a successful passcode unlock and has a 15-minute lifetime.
 
 ### Auth
 
@@ -280,7 +282,7 @@ Unless labeled **Public**, endpoints require a valid private session supplied as
 | --- | --- | --- |
 | `GET` | `/api/status` | Health check. |
 | `POST` | `/api/unlock` | Accepts `{ "passcode": "…" }`; issues the session cookie. |
-| `POST` | `/api/lock` | Clears the session cookie. |
+| `POST` | `/api/lock` | Revokes the active session and clears the cookie. |
 | `GET` | `/api/whoami` | Returns Telegram chats found in bot updates when authenticated. |
 
 ### Files and folders
@@ -318,7 +320,7 @@ See the request handling code in [`backend/src/main/java/com/vault/controller`](
 ## Security notes
 
 - `APP_PASSCODE` is compared using a constant-time digest comparison.
-- Sessions and upload receipts use HMAC-SHA256 with `SESSION_SECRET`.
+- The backend keeps opaque sessions in memory for 15 minutes. Logout and backend restarts invalidate them. Upload receipts use HMAC-SHA256 with `SESSION_SECRET`.
 - Upload receipts expire after 30 minutes and are bound to either the private upload scope or one share token.
 - Private session cookies are `HttpOnly`; `Secure` is enabled when the request is HTTPS (including `X-Forwarded-Proto: https`).
 - Supabase RLS migrations deny direct public access; only the backend should use the service-role key.
