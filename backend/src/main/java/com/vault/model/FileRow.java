@@ -1,5 +1,6 @@
 package com.vault.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -15,6 +16,7 @@ import java.util.List;
 @NoArgsConstructor
 @AllArgsConstructor
 @Builder
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class FileRow {
 
     private String id;
@@ -34,6 +36,21 @@ public class FileRow {
     @JsonProperty("folder_id")
     private String folderId;
 
+    @JsonProperty("sha256")
+    private String sha256;
+
+    @JsonProperty("original_path")
+    private String originalPath;
+
+    @JsonProperty("folder_path")
+    private String folderPath;
+
+    @JsonProperty("full_path")
+    private String fullPath;
+
+    @JsonProperty("restore_status")
+    private String restoreStatus;
+
     @JsonProperty("created_at")
     private String createdAt;
 
@@ -44,6 +61,7 @@ public class FileRow {
     @NoArgsConstructor
     @AllArgsConstructor
     @Builder
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public static class FilePart {
         private int index;
 

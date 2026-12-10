@@ -278,7 +278,14 @@ export async function prepareFolderUpload(items, currentFolderId) {
     const dirPath = parts.length > 0 ? parts.join('/') + '/' : '';
 
     const folderId = pathToId.get(dirPath) ?? currentFolderId;
-    result.push({ file: item.file, folderId });
+    result.push({
+      file: item.file,
+      folderId,
+      relativePath: item.relativePath,
+      originalPath: item.relativePath,
+      sha256: item.sha256 || null,
+      handle: item.handle || null,
+    });
   }
 
   return result;

@@ -3,9 +3,11 @@ import { useState, useEffect } from "react";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { setVaultSession, vaultFetch } from "@/lib/apiClient";
+import { useUploadManager } from "@/contexts/UploadContext";
 
 export function Settings() {
   const nav = useNavigate();
+  const { pauseForVaultLock } = useUploadManager();
   const [chats, setChats] = useState(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState(null);
@@ -34,6 +36,7 @@ export function Settings() {
   }
 
   async function lock() {
+    pauseForVaultLock();
     await vaultFetch("/api/lock", { method: "POST" });
     setVaultSession(null);
     nav("/unlock");

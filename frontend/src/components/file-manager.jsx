@@ -1,26 +1,27 @@
 import { useMemo, useRef, useState, useEffect, useCallback } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
-import { Upload, Search, LayoutGrid, Rows3, Settings as SettingsIcon, Image as ImageIcon, Film, Music, FileText, Archive, Cloud, File as FileIcon, Download, Trash2, Loader2, FolderPlus, Folder, ChevronRight, ChevronLeft, Home, X, MoreHorizontal, Pencil, FolderInput, RotateCcw, CheckSquare, PackageOpen, AlertCircle, CheckCircle2, Share2, FolderUp, } from "lucide-react";
+import { Link, useNavigate } from "react-router-dom";
+import { Upload, Search, LayoutGrid, Rows3, Settings as SettingsIcon, Image as ImageIcon, Film, Music, FileText, Archive, Cloud, File as FileIcon, Download, Trash2, Loader2, FolderPlus, Folder, ChevronRight, ChevronLeft, Home, X, MoreHorizontal, Pencil, FolderInput, CheckSquare, PackageOpen, Share2, FolderUp, Lock, FileSpreadsheet, ShieldCheck, } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Progress } from "@/components/ui/progress";
 import { Checkbox } from "@/components/ui/checkbox";
-import { formatBytes, formatDate } from "@/lib/format";
-import { uploadFile, createUploadCheckpoint } from "@/lib/upload";
+import { formatBytes, formatDate, formatExactSize, formatGB } from "@/lib/format";
 import {
   readDroppedItems,
   hasDirectoryEntry,
   filesFromWebkitDirectory,
   prepareFolderUpload,
 } from "@/lib/folderTraversal";
-import { MAX_AUTOMATIC_UPLOAD_RETRIES, createUploadQueue, waitForUploadRetry, } from "@/lib/upload-policy";
+import { useUploadManager } from "@/contexts/UploadContext";
+import { UploadTray } from "@/components/UploadTray";
+import { FolderBackupPreviewDialog } from "@/components/FolderBackupPreviewDialog";
+import { downloadRestoreCsv } from "@/lib/restoreCsv";
 import { FilePreview } from "@/components/file-preview";
 import { NewFolderDialog } from "@/components/new-folder-dialog";
 import { FolderPicker } from "@/components/folder-picker";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ShareFolderDialog } from "@/components/share-folder-dialog";
-import { vaultFetch, vaultUrl, downloadFileById } from "@/lib/vault-client";
+import { vaultFetch, vaultUrl, downloadFileById, setVaultSession } from "@/lib/vault-client";
 import { toast as sonnerToast } from "sonner";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger, } from "@/components/ui/dropdown-menu";
 const KIND_ORDER = [
@@ -72,8 +73,6 @@ function generateId() {
   }
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 }
-// ---------- concurrent upload pool ----------
-const UPLOAD_CONCURRENCY = 3;
 // ---------- Date grouping ----------
 function getDateGroupLabel(iso) {
   const d = new Date(iso);
@@ -107,6 +106,8 @@ function groupFilesByDate(files) {
 }
 export function FileManager() {
   const qc = useQueryClient();
+  const nav = useNavigate();
+  const { startUpload: enqueueUploads, pauseForVaultLock } = useUploadManager();
   const [q, setQ] = useState("");
   // Custom premium notification state
   const [notification, setNotification] = useState(null);
@@ -131,8 +132,8 @@ export function FileManager() {
   const [sort, setSort] = useState("created_desc");
   const [view, setView] = useState("grid");
   const [previewId, setPreviewId] = useState(null);
-  const [uploads, setUploads] = useState([]);
-  const [uploadQueue] = useState(() => createUploadQueue(UPLOAD_CONCURRENCY));
+  const [pendingBackupItems, setPendingBackupItems] = useState(null);
+  const [backupPreviewOpen, setBackupPreviewOpen] = useState(false);
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
   // Folder state
@@ -217,6 +218,10 @@ export function FileManager() {
     queryFn: async () => {
       const param = currentFolderId ?? "root";
       const res = await vaultFetch(`/api/folders?parent_id=${param}`);
+      if (res.status === 401) {
+        pauseForVaultLock();
+        throw new Error("locked");
+      }
       if (!res.ok)
         throw new Error("Failed");
       const j = (await res.json());
@@ -237,6 +242,10 @@ export function FileManager() {
     queryKey: ["files", q, kind, sort, currentFolderId],
     queryFn: async () => {
       const res = await vaultFetch(`/api/files?${params.toString()}`);
+      if (res.status === 401) {
+        pauseForVaultLock();
+        throw new Error("locked");
+      }
       if (!res.ok)
         throw new Error("Failed");
       const j = (await res.json());
@@ -409,160 +418,53 @@ export function FileManager() {
       setFolderDownloading(null);
     }
   }, []);
-  const scheduleUpload = useCallback((item) => {
-    const { id, file, folderId, controller, checkpoint } = item;
-    if (uploadQueue.has(id)) return;
-    const update = changes => setUploads(rows => rows.map(row => row.id === id ? { ...row, ...changes } : row));
-    update({ status: "queued", error: undefined });
-    return uploadQueue.enqueue(id, async () => {
-      for (let attempt = 0; ; attempt++) {
-        if (controller.signal.aborted) return;
-        update({ status: "active" });
-        try {
-          await uploadFile(file, progress => update({ progress }), folderId, controller.signal, checkpoint);
-          update({ status: "done" });
-          toast.success(`Uploaded ${file.name}`);
-          qc.invalidateQueries({ queryKey: ["files"] });
-          qc.invalidateQueries({ queryKey: ["folders"] });
-          setTimeout(() => setUploads(rows => rows.filter(row => row.id !== id)), 2500);
-          return;
-        } catch (err) {
-          if (controller.signal.aborted) return;
-          const message = err instanceof Error ? err.message : "Upload failed";
-          if (err?.name === "DuplicateFileError" || attempt >= MAX_AUTOMATIC_UPLOAD_RETRIES) {
-            update({ status: "failed", error: message });
-            toast.error(`${file.name}: ${message}`);
-            return;
-          }
-          update({ status: "retrying" });
-          try {
-            await waitForUploadRetry(1500, controller.signal);
-          } catch {
-            return;
-          }
-        }
-      }
+  const folderPathLabel = useMemo(() => {
+    if (breadcrumbs.length === 0) return "/";
+    return "/" + breadcrumbs.map((b) => b.name).join("/");
+  }, [breadcrumbs]);
+
+  const startUpload = useCallback(async (filesToUpload, uploadOptions = {}) => {
+    await enqueueUploads(filesToUpload, currentFolderId, {
+      folderLabel: folderPathLabel,
+      ...uploadOptions,
     });
-  }, [qc, toast, uploadQueue]);
-  // Concurrent upload pool (supports single files or files destined for subfolders)
-  const startUpload = useCallback(async (filesToUpload) => {
-    // Normalize input: each item is { file: File, folderId: string | null }
-    const normalizedItems = (filesToUpload || []).map((item) => {
-      if (item instanceof File) {
-        return { file: item, folderId: currentFolderId };
-      }
-      return {
-        file: item.file,
-        folderId: item.folderId !== undefined ? item.folderId : currentFolderId,
-      };
-    });
+  }, [currentFolderId, enqueueUploads, folderPathLabel]);
 
-    if (normalizedItems.length === 0) return;
-
-    // Deduplicate within the batch (taking target folderId into account)
-    const seen = new Set();
-    const uniqueItems = [];
-    const duplicates = [];
-
-    for (const item of normalizedItems) {
-      const key = `${item.folderId || "root"}\u0000${item.file.name}\u0000${item.file.size}`;
-      if (seen.has(key)) {
-        duplicates.push(item);
-      } else {
-        seen.add(key);
-        uniqueItems.push({ ...item, checkpoint: createUploadCheckpoint(item.file, item.folderId) });
-      }
-    }
-
-    const recoverable = uniqueItems.filter((item) => item.checkpoint.parts.every(Boolean));
-    const candidates = uniqueItems.filter((item) => !item.checkpoint.parts.every(Boolean));
-    const nonDuplicates = [...recoverable];
-
-    if (candidates.length > 0) {
-      // Group candidates by target folder_id for server check
-      const byFolder = new Map();
-      for (const item of candidates) {
-        const fid = item.folderId || null;
-        if (!byFolder.has(fid)) byFolder.set(fid, []);
-        byFolder.get(fid).push(item);
-      }
-
-      for (const [folderId, folderCandidates] of byFolder.entries()) {
-        try {
-          const response = await vaultFetch("/api/upload-check", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              folder_id: folderId,
-              files: folderCandidates.map((c) => ({ filename: c.file.name, size: c.file.size })),
-            }),
-          });
-          if (!response.ok)
-            throw new Error(`Duplicate check failed (${response.status})`);
-          const result = (await response.json());
-          const duplicateIndexes = new Set(result.duplicateIndexes || []);
-          duplicates.push(...folderCandidates.filter((_, index) => duplicateIndexes.has(index)));
-          nonDuplicates.push(...folderCandidates.filter((_, index) => !duplicateIndexes.has(index)));
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "Could not check for duplicates";
-          nonDuplicates.push(...folderCandidates.map(item => ({ ...item, error: message })));
-          toast.error(message);
-        }
-      }
-    }
-
-    if (duplicates.length > 0) {
-      if (duplicates.length === 1) {
-        toast.error(`"${duplicates[0].file.name}" already exists in its folder`);
-      } else {
-        toast.error(`${duplicates.length} duplicate files skipped`);
-      }
-    }
-
-    if (nonDuplicates.length === 0)
-      return;
-
-    // Sort files by creation order ascending (oldest first, newest last)
-    // so oldest files are uploaded first and newest file is on top when completed
-    const sortedItems = [...nonDuplicates].sort((a, b) => a.file.lastModified - b.file.lastModified);
-    const items = sortedItems.map((item) => ({
-      id: generateId(),
-      ...item,
-      status: item.error ? "failed" : "queued",
-      progress: null,
-      controller: new AbortController(),
-    }));
-
-    // Register all files in state immediately so user sees complete bulk queue
-    setUploads((prev) => [...prev, ...items]);
-
-    await Promise.all(items.filter(item => !item.error).map(scheduleUpload));
-  }, [currentFolderId, scheduleUpload, toast]);
-
-  // Handle folder files: creates necessary server folders and uploads files into them
-  const handleFolderFilesUpload = useCallback(async (items) => {
+  // Open Folder Backup Preview dialog before creating folders or transferring files
+  const handleFolderFilesUpload = useCallback((items) => {
     if (!items || items.length === 0) return;
-    toast.info("Preparing folder structure...");
+    setPendingBackupItems(items);
+    setBackupPreviewOpen(true);
+  }, []);
+
+  const handleConfirmFolderBackup = useCallback(async (itemsToUpload) => {
+    if (!itemsToUpload || itemsToUpload.length === 0) return;
+    toast.info("Preparing backup folders...");
     try {
-      const prepared = await prepareFolderUpload(items, currentFolderId);
+      const prepared = await prepareFolderUpload(itemsToUpload, currentFolderId);
       qc.invalidateQueries({ queryKey: ["folders"] });
       if (prepared.length === 0) {
         toast.success("Folders created");
         return;
       }
-      toast.info(`Uploading ${prepared.length} files...`);
-      await startUpload(prepared);
+      toast.info(`Starting backup of ${prepared.length} new file${prepared.length !== 1 ? "s" : ""}...`);
+      await startUpload(prepared, { skipDuplicateCheck: true });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to process folder upload";
+      const msg = err instanceof Error ? err.message : "Failed to process folder backup";
       toast.error(msg);
     }
   }, [currentFolderId, qc, startUpload, toast]);
 
-  const cancelUpload = useCallback((item) => {
-    item.controller.abort();
-    item.checkpoint.clear();
-    setUploads(rows => rows.filter(row => row.id !== item.id));
-  }, []);
+  const handleLockVault = useCallback(async () => {
+    pauseForVaultLock();
+    try {
+      await vaultFetch("/api/lock", { method: "POST" });
+    } catch {
+      // ignore network errors on lock
+    }
+    setVaultSession(null);
+    nav("/unlock");
+  }, [nav, pauseForVaultLock]);
   // drag & drop overlay
   const [dragActive, setDragActive] = useState(false);
   useEffect(() => {
@@ -621,7 +523,6 @@ export function FileManager() {
   const allSelected = allFileIds.length > 0 && allFileIds.every((id) => selectedIds.has(id));
   // Date-grouped files for gallery view
   const dateGroups = useMemo(() => groupFilesByDate(files), [files]);
-  const failedUploads = useMemo(() => uploads.filter(u => u.status === "failed"), [uploads]);
   const canGoBack = breadcrumbs.length > 0 || currentFolderId !== null;
   return (<div className="min-h-screen bg-background text-foreground">
     {/* Premium Dynamic Notification Pill */}
@@ -681,7 +582,10 @@ export function FileManager() {
         {/* Search — inline on desktop */}
         <div className="relative flex-1 hidden sm:block max-w-xl mx-2">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search files…" className="pl-9 h-11 text-base rounded-xl" />
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder='Search exact filename, "full/path", or hash…' className="pl-9 pr-9 h-11 text-base rounded-xl" />
+          {q && (<button onClick={() => setQ("")} className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground" aria-label="Clear search">
+            <X className="h-4 w-4" />
+          </button>)}
         </div>
 
         <div className="ml-auto flex items-center gap-2">
@@ -708,6 +612,10 @@ export function FileManager() {
               <Rows3 className="h-5 w-5" />
             </button>
           </div>
+
+          <button onClick={handleLockVault} className="h-10 w-10 flex items-center justify-center rounded-xl border border-border text-muted-foreground hover:text-amber-400 hover:bg-muted transition-colors" aria-label="Lock vault" title="Lock vault (uploads stay resumable)">
+            <Lock className="h-4.5 w-4.5" />
+          </button>
 
           <Link to="/settings" className="h-10 w-10 flex items-center justify-center rounded-xl border border-border text-muted-foreground hover:text-foreground hover:bg-muted transition-colors" aria-label="Settings">
             <SettingsIcon className="h-5 w-5" />
@@ -757,7 +665,7 @@ export function FileManager() {
       <div className="sm:hidden px-4 pb-3">
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search files…" className="pl-9 h-11 text-base rounded-xl w-full" />
+          <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder='Search exact filename, "full/path", or hash…' className="pl-9 h-11 text-base rounded-xl w-full" />
           {q && (<button onClick={() => setQ("")} className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground">
             <X className="h-4 w-4" />
           </button>)}
@@ -830,10 +738,35 @@ export function FileManager() {
           </div>
         </section>)}
 
+        {/* ── Search Restore Bar ── */}
+        {isSearching && files.length > 0 && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/20 px-4 py-2.5 text-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-foreground">
+                {files.length} result{files.length !== 1 ? "s" : ""} for &ldquo;{q}&rdquo;
+              </span>
+              <span className="text-muted-foreground tabular-nums">
+                · {formatGB(totalSize)} ({totalSize.toLocaleString()} bytes)
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 text-xs rounded-lg gap-1.5"
+                onClick={() => downloadRestoreCsv(files)}
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 text-primary" />
+                Export CSV
+              </Button>
+            </div>
+          </div>
+        )}
+
         {/* ── Files ── */}
         {files.length > 0 && (<>
           {/* Select-all bar */}
-          <div className="mb-4 flex items-center gap-3 px-1">
+          <div className="mb-4 flex flex-wrap items-center gap-3 px-1">
             <button onClick={() => selectAll(allFileIds)} className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors group" aria-label={allSelected ? "Deselect all" : "Select all files"}>
               <div className={`h-5 w-5 rounded border-2 flex items-center justify-center transition-colors ${allSelected
                 ? "bg-primary border-primary text-primary-foreground"
@@ -857,10 +790,24 @@ export function FileManager() {
             {selectedIds.size > 0 && (<button onClick={() => setSelectedIds(new Set())} className="text-sm text-muted-foreground hover:text-foreground ml-1">
               Clear
             </button>)}
-            {allSelected && (<Button size="sm" variant="outline" className="ml-auto h-9 text-sm rounded-xl" onClick={handleBulkDownload} disabled={bulkDownloading}>
-              {bulkDownloading ? (<Loader2 className="h-4 w-4 mr-2 animate-spin" />) : (<Download className="h-4 w-4 mr-2" />)}
-              {bulkDownloading ? "Preparing…" : `Download all ${files.length}`}
-            </Button>)}
+            <div className="ml-auto flex items-center gap-2">
+              {!isSearching && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-9 text-sm rounded-xl gap-1.5"
+                  onClick={() => downloadRestoreCsv(files)}
+                  title="Export CSV with path, size, hash, and restore status"
+                >
+                  <FileSpreadsheet className="h-4 w-4" />
+                  <span className="hidden sm:inline">Export CSV</span>
+                </Button>
+              )}
+              {allSelected && (<Button size="sm" variant="outline" className="h-9 text-sm rounded-xl" onClick={handleBulkDownload} disabled={bulkDownloading}>
+                {bulkDownloading ? (<Loader2 className="h-4 w-4 mr-2 animate-spin" />) : (<Download className="h-4 w-4 mr-2" />)}
+                {bulkDownloading ? "Preparing…" : `Download all ${files.length}`}
+              </Button>)}
+            </div>
           </div>
 
           {view === "grid" ? (
@@ -876,7 +823,7 @@ export function FileManager() {
                   </span>
                 </div>
                 <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-1.5 sm:gap-2">
-                  {groupFiles.map((f) => (<GridCard key={f.id} file={f} selected={selectedIds.has(f.id)} anySelected={selectedIds.size > 0} onSelect={() => toggleSelect(f.id)} onOpen={() => setPreviewId(f.id)} onDelete={() => setPendingDelete({ type: "file", id: f.id, name: f.filename })} onMove={() => {
+                  {groupFiles.map((f) => (<GridCard key={f.id} file={f} showPath={isSearching} selected={selectedIds.has(f.id)} anySelected={selectedIds.size > 0} onSelect={() => toggleSelect(f.id)} onOpen={() => setPreviewId(f.id)} onDelete={() => setPendingDelete({ type: "file", id: f.id, name: f.filename })} onMove={() => {
                     setMoveFileId(f.id);
                     setMovePickerOpen(true);
                   }} />))}
@@ -937,124 +884,20 @@ export function FileManager() {
       </div>
     </div>)}
 
-    {/* Upload tray */}
-    {uploads.length > 0 && (<div className={`fixed z-40 rounded-2xl border border-border/80 bg-card/90 backdrop-blur-xl shadow-2xl overflow-hidden transition-all
-            left-3 right-3 sm:left-auto sm:right-4 sm:w-85
-            ${selectedIds.size > 0 ? "bottom-20 sm:bottom-20" : "bottom-4"}
-          `}>
-      <div className="px-4 py-3 border-b border-border/50 bg-muted/40 flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Upload className={`h-4 w-4 text-primary ${uploads.some(u => u.status === "active") ? 'animate-bounce' : ''}`} />
-          <span className="font-semibold text-sm text-foreground">
-            File Uploads
-          </span>
-          <span className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-primary/10 text-primary">
-            {uploads.filter(u => u.status === "active").length} active
-          </span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          {failedUploads.length > 0 && (<button onClick={() => failedUploads.forEach(scheduleUpload)} className="text-xs text-amber-500 hover:text-amber-400 font-medium flex items-center gap-1 transition-colors px-2 py-0.5 rounded-md hover:bg-amber-500/10 border border-amber-500/20" aria-label="Retry all failed uploads" title="Retry all failed uploads in bulk">
-            <RotateCcw className="h-3 w-3" />
-            <span>Retry Failed ({failedUploads.length})</span>
-          </button>)}
-          <button onClick={() => setUploads((u) => u.filter(x => x.status !== "done"))} className="text-xs text-muted-foreground hover:text-foreground font-medium transition-colors" aria-label="Clear finished uploads">
-            Clear Completed
-          </button>
-        </div>
-      </div>
-      <ul className="max-h-80 overflow-y-auto divide-y divide-border/40">
-        {uploads.map((u) => {
-          const done = u.status === "done";
-          const loaded = u.status === "active" ? u.progress?.loaded ?? 0 : u.checkpoint.confirmedBytes;
-          const pct = u.file.size ? Math.round(loaded / u.file.size * 100) : 0;
-          const phase = u.status === 'active' ? u.progress?.phase ?? 'uploading' : u.status;
-          const isWaiting = phase === 'processing' || phase === 'finalizing';
-          const kind = getFileKind(u.file.type);
-          const FileIconComponent = kindIcon(kind);
-          return (<li key={u.id} className="p-4 transition-colors hover:bg-muted/10">
-            <div className="flex items-start gap-3">
-              <div className={`p-2 rounded-xl shrink-0 ${u.error
-                ? 'bg-destructive/10 text-destructive'
-                : done
-                  ? 'bg-emerald-500/10 text-emerald-500'
-                  : 'bg-primary/5 text-primary'}`}>
-                <FileIconComponent className="h-4 w-4" />
-              </div>
+    {/* Upload tray (persists across vault lock/unlock) */}
+    <UploadTray hasBulkBar={selectedIds.size > 0} />
 
-              <div className="flex-1 min-w-0">
-                <div className="flex items-start justify-between gap-2">
-                  <span className="truncate font-medium text-sm text-foreground block" title={u.file.name}>
-                    {u.file.name}
-                  </span>
-                  <span className="tabular-nums text-muted-foreground shrink-0 text-xs mt-0.5">
-                    {formatBytes(u.file.size)}
-                  </span>
-                </div>
-
-                {/* Progress bar line */}
-                <div className="mt-2.5 flex items-center gap-2">
-                  <Progress value={done ? 100 : pct} className={`h-1.5 flex-1 transition-all ${u.error
-                    ? "[&>div]:bg-destructive bg-destructive/20"
-                    : done
-                      ? "[&>div]:bg-emerald-500 bg-emerald-500/20"
-                      : isWaiting
-                        ? "[&>div]:bg-primary/80"
-                        : ""}`} />
-                  <span className={`tabular-nums text-xs font-semibold w-10 text-right shrink-0 ${u.error
-                    ? "text-destructive"
-                    : done
-                      ? "text-emerald-500"
-                      : "text-muted-foreground"}`}>
-                    {u.error ? "Failed" : done ? "100%" : `${pct}%`}
-                  </span>
-                </div>
-
-                {/* Status / details subtext line */}
-                <div className="mt-1.5 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs">
-                    {u.error ? (<span className="text-destructive flex items-center gap-1">
-                      <AlertCircle className="h-3 w-3 shrink-0" />
-                      <span title={u.error}>{u.error.length > 28 ? `${u.error.slice(0, 28)}...` : u.error}</span>
-                    </span>) : done ? (<span className="text-emerald-500 flex items-center gap-1">
-                      <CheckCircle2 className="h-3 w-3 shrink-0" />
-                      <span>Complete</span>
-                    </span>) : (<span className="text-muted-foreground flex items-center gap-1">
-                      {phase === 'queued' && <span>Queued</span>}
-                      {phase === 'retrying' && <span>Waiting to retry...</span>}
-                      {phase === 'processing' && (<>
-                        <Loader2 className="h-3 w-3 animate-spin text-primary shrink-0" />
-                        <span className="text-primary font-medium animate-pulse">Processing...</span>
-                      </>)}
-                      {phase === 'finalizing' && (<>
-                        <Loader2 className="h-3 w-3 animate-spin text-primary shrink-0" />
-                        <span className="text-primary font-medium animate-pulse">Saving to library...</span>
-                      </>)}
-                      {phase === 'uploading' && (<>
-                        {u.progress?.totalParts > 1 ? (<span>Part {u.progress.partIndex} of {u.progress.totalParts}</span>) : (<span>Uploading...</span>)}
-                      </>)}
-                    </span>)}
-                  </div>
-
-                  <div className="flex items-center gap-1">
-                    {u.error ? (<>
-                      <button onClick={() => scheduleUpload(u)} className="p-1 rounded-md text-muted-foreground hover:text-primary hover:bg-muted transition-colors" aria-label="Retry upload" title="Retry Upload">
-                        <RotateCcw className="h-3.5 w-3.5" />
-                      </button>
-                      <button onClick={() => cancelUpload(u)} className="p-1 rounded-md text-muted-foreground hover:text-destructive" aria-label="Dismiss failed upload" title="Dismiss">
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </>) : u.status !== "done" ? (<button onClick={() => cancelUpload(u)} className="p-1 rounded-md text-muted-foreground hover:text-destructive hover:bg-muted transition-colors" aria-label="Cancel upload" title="Cancel Upload">
-                      <X className="h-3.5 w-3.5" />
-                    </button>) : null}
-                  </div>
-                </div>
-
-              </div>
-            </div>
-          </li>);
-        })}
-      </ul>
-    </div>)}
+    {/* Folder Backup Preview Dialog */}
+    <FolderBackupPreviewDialog
+      open={backupPreviewOpen}
+      onOpenChange={(open) => {
+        setBackupPreviewOpen(open);
+        if (!open) setPendingBackupItems(null);
+      }}
+      rawItems={pendingBackupItems}
+      targetFolderId={currentFolderId}
+      onConfirmBackup={handleConfirmFolderBackup}
+    />
 
     {/* Drag overlay */}
     {dragActive && (<div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur pointer-events-none">
@@ -1205,9 +1048,11 @@ function FolderGridCard({ folder, onOpen, onRename, onDelete, onDownload, onShar
     </div>
   </div>);
 }
-function GridCard({ file, selected, anySelected, onSelect, onOpen, onDelete, onMove, }) {
+function GridCard({ file, showPath, selected, anySelected, onSelect, onOpen, onDelete, onMove, }) {
   const Icon = kindIcon(file.kind);
   const hasThumb = !!file.thumb_file_id || file.kind === "image";
+  const folderPathDisplay = file.folder_path || "/";
+  const exactBytes = Number(file.size_bytes ?? 0);
   return (<div className={`group relative rounded-xl border bg-card overflow-hidden transition-all active:scale-95 ${selected ? "border-primary ring-2 ring-primary/30" : "border-border hover:border-primary/40"}`}>
     {/* Checkbox overlay */}
     <div className={`absolute top-2 left-2 z-10 transition-opacity ${selected || anySelected ? "opacity-100" : "opacity-0 group-hover:opacity-100"}`}>
@@ -1236,11 +1081,24 @@ function GridCard({ file, selected, anySelected, onSelect, onOpen, onDelete, onM
         </div>)}
       </div>
       <div className="px-2 py-2">
-        <div className="text-sm font-medium truncate leading-tight">{file.filename}</div>
-        <div className="mt-0.5 flex items-center justify-between text-xs tabular-nums text-muted-foreground">
-          <span>{formatBytes(Number(file.size_bytes))}</span>
-          <span>{formatDate(file.created_at)}</span>
+        <div className="text-sm font-medium truncate leading-tight" title={file.full_path || file.filename}>{file.filename}</div>
+        {showPath && (
+          <div className="mt-0.5 text-[11px] font-mono text-primary/90 truncate" title={file.full_path || folderPathDisplay}>
+            {folderPathDisplay}
+          </div>
+        )}
+        <div className="mt-0.5 flex items-center justify-between gap-1 text-xs tabular-nums text-muted-foreground">
+          <span title={formatExactSize(exactBytes)}>
+            {showPath ? `${formatBytes(exactBytes)} (${exactBytes.toLocaleString()} B)` : formatBytes(exactBytes)}
+          </span>
+          {!showPath && <span>{formatDate(file.created_at)}</span>}
         </div>
+        {showPath && file.restore_status && (
+          <div className="mt-1 flex items-center gap-1 text-[10px] font-medium text-emerald-400">
+            <ShieldCheck className="h-3 w-3 shrink-0" />
+            <span className="truncate">{file.restore_status}</span>
+          </div>
+        )}
       </div>
     </button>
 
@@ -1268,7 +1126,7 @@ function GridCard({ file, selected, anySelected, onSelect, onOpen, onDelete, onM
   </div>);
 }
 function ListView({ folders, files, selectedIds, allSelected, onSelectAll, onSelectFile, onOpenFile, onOpenFolder, onDeleteFile, onDeleteFolder, onDownloadFolder, folderDownloading, onMoveFile, onRenameFolder, renamingFolderId, folderNewName, onFolderNewNameChange, onFolderRenameSubmit, onFolderRenameCancel, onShareFolder, }) {
-  return (<div className="rounded-2xl border border-border overflow-hidden">
+  return (<div className="rounded-2xl border border-border overflow-x-auto">
     <table className="w-full text-sm">
       <thead className="bg-muted/40 text-sm text-muted-foreground">
         <tr>
@@ -1278,9 +1136,10 @@ function ListView({ folders, files, selectedIds, allSelected, onSelectAll, onSel
             </button>
           </th>
           <th className="text-left px-4 py-3 font-semibold">Name</th>
-          <th className="text-left px-4 py-3 font-semibold w-24 hidden sm:table-cell">Kind</th>
-          <th className="text-right px-4 py-3 font-semibold w-24 tabular-nums hidden sm:table-cell">Size</th>
-          <th className="text-right px-4 py-3 font-semibold w-32 tabular-nums">Added</th>
+          <th className="text-left px-4 py-3 font-semibold hidden md:table-cell">Folder Path</th>
+          <th className="text-right px-4 py-3 font-semibold w-44 tabular-nums hidden sm:table-cell">Exact Size</th>
+          <th className="text-left px-4 py-3 font-semibold w-28 hidden lg:table-cell">Status</th>
+          <th className="text-right px-4 py-3 font-semibold w-28 tabular-nums">Added</th>
           <th className="w-32" />
         </tr>
       </thead>
@@ -1301,10 +1160,11 @@ function ListView({ folders, files, selectedIds, allSelected, onSelectAll, onSel
               }} onBlur={onFolderRenameCancel} onClick={(e) => e.stopPropagation()} autoFocus className="flex-1 bg-transparent border-b-2 border-primary outline-none text-base font-medium" />) : (<span className="truncate font-semibold text-base">{f.name}</span>)}
             </div>
           </td>
-          <td className="px-4 py-3 text-sm uppercase tracking-wider text-muted-foreground hidden sm:table-cell">
-            folder
+          <td className="px-4 py-3 text-xs font-mono text-muted-foreground hidden md:table-cell">
+            /{f.name}
           </td>
           <td className="px-4 py-3 text-right tabular-nums text-muted-foreground hidden sm:table-cell">—</td>
+          <td className="px-4 py-3 text-xs text-muted-foreground hidden lg:table-cell">Folder</td>
           <td className="px-4 py-3 text-right tabular-nums text-muted-foreground text-sm">
             {formatDate(f.created_at)}
           </td>
@@ -1329,6 +1189,7 @@ function ListView({ folders, files, selectedIds, allSelected, onSelectAll, onSel
         {files.map((f) => {
           const Icon = kindIcon(f.kind);
           const isSelected = selectedIds.has(f.id);
+          const exactBytes = Number(f.size_bytes ?? 0);
           return (<tr key={f.id} className={`border-t border-border hover:bg-muted/20 cursor-pointer transition-colors ${isSelected ? "bg-primary/5" : ""}`} onClick={() => onOpenFile(f.id)}>
             <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
               <Checkbox checked={isSelected} onCheckedChange={() => onSelectFile(f.id)} aria-label={`Select ${f.filename}`} className="h-5 w-5" />
@@ -1336,14 +1197,30 @@ function ListView({ folders, files, selectedIds, allSelected, onSelectAll, onSel
             <td className="px-4 py-3">
               <div className="flex items-center gap-3 min-w-0">
                 <Icon className="h-5 w-5 shrink-0 text-muted-foreground" />
-                <span className="truncate text-base font-medium">{f.filename}</span>
+                <div className="min-w-0">
+                  <div className="truncate text-base font-medium">{f.filename}</div>
+                  <div className="text-[11px] font-mono text-muted-foreground truncate md:hidden">
+                    {f.full_path || f.folder_path || "/"}
+                  </div>
+                </div>
               </div>
             </td>
-            <td className="px-4 py-3 text-sm uppercase tracking-wider text-muted-foreground hidden sm:table-cell">
-              {f.kind}
+            <td className="px-4 py-3 text-xs font-mono text-muted-foreground hidden md:table-cell max-w-xs truncate" title={f.full_path || f.folder_path || "/"}>
+              <div>{f.folder_path || "/"}</div>
+              {f.original_path && f.original_path !== f.filename && (
+                <div className="text-[10px] opacity-75 truncate" title={`Original: ${f.original_path}`}>
+                  orig: {f.original_path}
+                </div>
+              )}
             </td>
             <td className="px-4 py-3 text-right tabular-nums text-muted-foreground hidden sm:table-cell">
-              {formatBytes(Number(f.size_bytes))}
+              <div className="font-medium text-foreground">{formatBytes(exactBytes)}</div>
+              <div className="text-[11px]">{exactBytes.toLocaleString()} B</div>
+            </td>
+            <td className="px-4 py-3 text-xs hidden lg:table-cell">
+              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
+                {f.restore_status || (f.sha256 ? "Verified" : "Ready")}
+              </span>
             </td>
             <td className="px-4 py-3 text-right tabular-nums text-muted-foreground text-sm">
               {formatDate(f.created_at)}

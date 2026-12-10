@@ -10,6 +10,27 @@ export function formatBytes(n) {
   return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
 }
 
+export function formatGB(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return "0.00 GB";
+  const gb = n / (1024 ** 3);
+  if (gb >= 10) return `${gb.toFixed(1)} GB`;
+  if (gb >= 0.1) return `${gb.toFixed(2)} GB`;
+  if (gb >= 0.001) return `${gb.toFixed(3)} GB`;
+  return `${gb.toFixed(4)} GB`;
+}
+
+export function formatExactSize(bytes) {
+  const n = Number(bytes) || 0;
+  return `${formatBytes(n)} (${n.toLocaleString()} bytes)`;
+}
+
+export function formatSpeed(bytesPerSec) {
+  const n = Math.max(0, Number(bytesPerSec) || 0);
+  if (n < 1024) return `${Math.round(n)} B/s`;
+  return `${formatBytes(n)}/s`;
+}
+
 export function formatDate(iso) {
   if (!iso) return "";
   const d = new Date(iso);

@@ -8,6 +8,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -40,16 +41,25 @@ public class ShareController {
     private final TelegramService telegram;
     private final AuthController auth;
     private final UploadReceiptService uploadReceipts;
+    private final UploadSessionService uploadSessions;
 
     public ShareController(SharesDbService sharesDb, FoldersDbService foldersDb,
-                            FilesDbService filesDb, TelegramService telegram, AuthController auth,
-                            UploadReceiptService uploadReceipts) {
+                           FilesDbService filesDb, TelegramService telegram, AuthController auth,
+                           UploadReceiptService uploadReceipts) {
+        this(sharesDb, foldersDb, filesDb, telegram, auth, uploadReceipts, null);
+    }
+
+    @Autowired
+    public ShareController(SharesDbService sharesDb, FoldersDbService foldersDb,
+                           FilesDbService filesDb, TelegramService telegram, AuthController auth,
+                           UploadReceiptService uploadReceipts, UploadSessionService uploadSessions) {
         this.sharesDb = sharesDb;
         this.foldersDb = foldersDb;
         this.filesDb = filesDb;
         this.telegram = telegram;
         this.auth = auth;
         this.uploadReceipts = uploadReceipts;
+        this.uploadSessions = uploadSessions;
     }
 
     // ─── Folder share management ──────────────────────────────────────────────
@@ -199,6 +209,115 @@ public class ShareController {
         }
     }
 
+    // ─── Authenticated resumable upload sessions ──────────────────────────────
+
+    @PostMapping("/api/uploads/session")
+    public ResponseEntity<?> initOrResumeUploadSession(
+            @RequestBody Map<String, Object> body,
+            HttpServletRequest request) {
+
+        if (!auth.isUnlocked(request)) return ResponseEntity.status(401).body(Map.of("error", "locked"));
+        if (uploadSessions == null) {
+            return ResponseEntity.status(501).body(Map.of("error", "upload session tracking unavailable"));
+        }
+        try {
+            String requestedUploadId = body.get("uploadId") instanceof String s ? s : null;
+            String filename = body.get("filename") instanceof String s ? s : null;
+            if (filename == null || filename.isBlank()) {
+                return ResponseEntity.badRequest().body(Map.of("error", "filename required"));
+            }
+            long size = body.get("size") instanceof Number n ? n.longValue() : -1L;
+            if (size < 0) {
+                return ResponseEntity.badRequest().body(Map.of("error", "valid size required"));
+            }
+            long lastModified = body.get("lastModified") instanceof Number n ? n.longValue() : 0L;
+            String folderId = body.get("folder_id") instanceof String s ? s : null;
+            String originalPath = body.get("original_path") instanceof String s ? s : null;
+            String sha256 = body.get("sha256") instanceof String s ? s : null;
+            String mime = body.get("mime") instanceof String s ? s : "application/octet-stream";
+            int totalParts = body.get("totalParts") instanceof Number n ? Math.max(1, n.intValue()) : 1;
+            long chunkSize = body.get("chunkSize") instanceof Number n ? n.longValue() : 19L * 1024 * 1024;
+
+            UploadSessionService.UploadSession session = uploadSessions.initOrResume(
+                    requestedUploadId, "vault", filename, size, lastModified,
+                    folderId, originalPath, sha256, mime, totalParts, chunkSize);
+
+            Map<String, Object> resp = sessionResponseMap(session);
+            if ("completed".equals(session.status) && session.savedFileId != null) {
+                try {
+                    FileRow saved = filesDb.getFile(session.savedFileId);
+                    if (saved != null) {
+                        resp.put("file", saved);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            return ResponseEntity.ok(resp);
+        } catch (Exception e) {
+            log.error("initOrResumeUploadSession error", e);
+            return ResponseEntity.status(500).body(errorMap(e));
+        }
+    }
+
+    @GetMapping("/api/uploads/session/{uploadId}")
+    public ResponseEntity<?> getUploadSession(
+            @PathVariable String uploadId,
+            HttpServletRequest request) {
+
+        if (!auth.isUnlocked(request)) return ResponseEntity.status(401).body(Map.of("error", "locked"));
+        if (uploadSessions == null) return ResponseEntity.notFound().build();
+        UploadSessionService.UploadSession session = uploadSessions.getSession(uploadId, "vault");
+        if (session == null) return ResponseEntity.notFound().build();
+        return ResponseEntity.ok(sessionResponseMap(session));
+    }
+
+    @GetMapping("/api/uploads/active")
+    public ResponseEntity<?> listActiveUploadSessions(HttpServletRequest request) {
+        if (!auth.isUnlocked(request)) return ResponseEntity.status(401).body(Map.of("error", "locked"));
+        if (uploadSessions == null) return ResponseEntity.ok(Map.of("sessions", List.of()));
+        List<Map<String, Object>> list = uploadSessions.listActiveSessions("vault").stream()
+                .map(this::sessionResponseMap)
+                .toList();
+        return ResponseEntity.ok(Map.of("sessions", list));
+    }
+
+    @DeleteMapping("/api/uploads/session/{uploadId}")
+    public ResponseEntity<?> cancelUploadSession(
+            @PathVariable String uploadId,
+            HttpServletRequest request) {
+
+        if (!auth.isUnlocked(request)) return ResponseEntity.status(401).body(Map.of("error", "locked"));
+        if (uploadSessions == null) return ResponseEntity.ok(Map.of("ok", true));
+        uploadSessions.deleteSession(uploadId, "vault");
+        return ResponseEntity.ok(Map.of("ok", true));
+    }
+
+    private Map<String, Object> sessionResponseMap(UploadSessionService.UploadSession session) {
+        List<Map<String, Object>> confirmed = new ArrayList<>();
+        if (session.confirmedParts != null) {
+            for (UploadSessionService.ConfirmedPart p : session.confirmedParts.values()) {
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("index", p.index);
+                entry.put("size", p.size);
+                entry.put("receipt", p.receipt);
+                confirmed.add(entry);
+            }
+        }
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("uploadId", session.uploadId);
+        map.put("filename", session.filename);
+        map.put("size", session.size);
+        map.put("folder_id", session.folderId);
+        map.put("original_path", session.originalPath);
+        map.put("sha256", session.sha256);
+        map.put("totalParts", session.totalParts);
+        map.put("status", session.status);
+        map.put("savedFileId", session.savedFileId);
+        map.put("confirmedParts", confirmed);
+        map.put("confirmedBytes", session.confirmedBytes());
+        return map;
+    }
+
     // ─── Authenticated upload ─────────────────────────────────────────────────
 
     @PostMapping("/api/upload-check")
@@ -259,18 +378,47 @@ public class ShareController {
             @RequestParam(value = "mime", defaultValue = "application/octet-stream") String mime,
             @RequestParam(value = "index", defaultValue = "0") int index,
             @RequestParam(value = "totalParts", defaultValue = "1") int totalParts,
+            @RequestParam(value = "uploadId", required = false) String uploadId,
             HttpServletRequest request) {
 
         String session = auth.getSessionIdentity(request);
         if (session == null) return ResponseEntity.status(401).body(Map.of("error", "locked"));
+        if (blob.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "error", "FILE_REJECTED",
+                    "message", "Empty files (0 bytes) are not supported by Telegram"));
+        }
         try {
             boolean forceDocument = totalParts > 1;
             String partName = totalParts > 1 ? filename + ".part" + String.format("%04d", index) : filename;
             String caption = totalParts > 1 ? filename + " (part " + (index + 1) + "/" + totalParts + ")" : filename;
 
             Map<String, Object> telegramResult = sendFileToTelegram(blob, partName, mime, caption, forceDocument);
-            String scope = "session:" + session;
-            return ResponseEntity.ok(uploadReceiptResponse(telegramResult, index, blob.getSize(), scope));
+            String scope = "vault";
+            Map<String, Object> responseBody = uploadReceiptResponse(telegramResult, index, blob.getSize(), scope);
+            if (uploadSessions != null && uploadId != null && !uploadId.isBlank()) {
+                String fileId = (String) telegramResult.get("file_id");
+                Number messageId = (Number) telegramResult.get("message_id");
+                String thumbFileId = (String) telegramResult.get("thumb_file_id");
+                String receipt = (String) responseBody.get("receipt");
+                uploadSessions.recordConfirmedPart(
+                        uploadId, scope, index, blob.getSize(),
+                        fileId, messageId != null ? messageId.longValue() : 0L, thumbFileId, receipt);
+            }
+            return ResponseEntity.ok(responseBody);
+        } catch (TelegramUploadException e) {
+            log.warn("uploadChunk classified error ({}): {}", e.getErrorCode(), e.getMessage());
+            ResponseEntity.BodyBuilder builder = ResponseEntity.status(e.getHttpStatus());
+            if (e.getRetryAfterSeconds() != null && e.getRetryAfterSeconds() > 0) {
+                builder.header("Retry-After", Long.toString(e.getRetryAfterSeconds()));
+            }
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("error", e.getErrorCode());
+            err.put("message", e.getMessage());
+            if (e.getRetryAfterSeconds() != null) {
+                err.put("retryAfterSeconds", e.getRetryAfterSeconds());
+            }
+            return builder.body(err);
         } catch (Exception e) {
             log.error("uploadChunk error", e);
             return ResponseEntity.status(502).body(Map.of("error", e.getMessage()));
@@ -284,7 +432,7 @@ public class ShareController {
 
         String session = auth.getSessionIdentity(request);
         if (session == null) return ResponseEntity.status(401).body(Map.of("error", "locked"));
-        return doFinalize(body, "session:" + session);
+        return doFinalize(body, "vault", "session:" + session);
     }
 
     // ─── Share token endpoints ────────────────────────────────────────────────
@@ -493,6 +641,16 @@ public class ShareController {
 
             Map<String, Object> telegramResult = sendFileToTelegram(blob, partName, mime, caption, forceDocument);
             return ResponseEntity.ok(uploadReceiptResponse(telegramResult, index, blob.getSize(), "share:" + token));
+        } catch (TelegramUploadException e) {
+            ResponseEntity.BodyBuilder builder = ResponseEntity.status(e.getHttpStatus());
+            if (e.getRetryAfterSeconds() != null && e.getRetryAfterSeconds() > 0) {
+                builder.header("Retry-After", Long.toString(e.getRetryAfterSeconds()));
+            }
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("error", e.getErrorCode());
+            err.put("message", e.getMessage());
+            if (e.getRetryAfterSeconds() != null) err.put("retryAfterSeconds", e.getRetryAfterSeconds());
+            return builder.body(err);
         } catch (Exception e) {
             return ResponseEntity.status(502).body(Map.of("error", e.getMessage()));
         }
@@ -511,7 +669,7 @@ public class ShareController {
             if (folderId == null) return ResponseEntity.status(403).body(Map.of("error", "folder not in share tree"));
             Map<String, Object> scopedBody = new HashMap<>(body);
             scopedBody.put("folder_id", folderId);
-            return doFinalize(scopedBody, "share:" + token);
+            return doFinalize(scopedBody, "share:" + token, null);
         } catch (Exception e) {
             return ResponseEntity.status(500).body(Map.of("error", e.getMessage()));
         }
@@ -682,13 +840,30 @@ public class ShareController {
                     int errorCode = json.path("error_code").asInt();
                     String description = json.path("description").asText();
 
-                    // 429 rate-limit: honour retry_after
-                    if (errorCode == 429 && attempt < UPLOAD_MAX_RETRIES - 1) {
-                        long retryAfter = json.path("parameters").path("retry_after").asLong(3) * 1000
-                                + (long) (Math.random() * 500);
-                        log.warn("Telegram 429 on chunk upload, retrying after {}ms (attempt {})", retryAfter, attempt + 1);
-                        Thread.sleep(retryAfter);
-                        continue;
+                    // 429 rate-limit: honour short retry_after, otherwise surface retry delay to queue countdown
+                    if (errorCode == 429) {
+                        long retryAfterSeconds = Math.max(1L, json.path("parameters").path("retry_after").asLong(3));
+                        if (retryAfterSeconds <= 4 && attempt < UPLOAD_MAX_RETRIES - 1) {
+                            long retryAfter = retryAfterSeconds * 1000 + (long) (Math.random() * 500);
+                            log.warn("Telegram 429 on chunk upload, retrying after {}ms (attempt {})", retryAfter, attempt + 1);
+                            Thread.sleep(retryAfter);
+                            continue;
+                        }
+                        throw new TelegramUploadException(
+                                429,
+                                "RATE_LIMITED",
+                                "Telegram rate limited uploads. Retry in " + retryAfterSeconds + "s.",
+                                retryAfterSeconds);
+                    }
+                    // 4xx permanent rejections (e.g. 400 Bad Request, 413 Request Entity Too Large)
+                    if (errorCode == 400 || errorCode == 413 || errorCode == 415 || errorCode == 422
+                            || (resp.statusCode() >= 400 && resp.statusCode() < 500 && resp.statusCode() != 429)) {
+                        int status = (errorCode == 413 || resp.statusCode() == 413) ? 413 : 400;
+                        throw new TelegramUploadException(
+                                status,
+                                "FILE_REJECTED",
+                                "Telegram rejected " + method + ": " + description,
+                                null);
                     }
                     // 5xx server errors: exponential back-off
                     if (resp.statusCode() >= 500 && attempt < UPLOAD_MAX_RETRIES - 1) {
@@ -698,7 +873,8 @@ public class ShareController {
                         Thread.sleep(backoff);
                         continue;
                     }
-                    throw new IOException("Telegram " + method + " failed: " + description);
+                    throw new TelegramUploadException(502, "UPLOAD_TRANSIENT_ERROR",
+                            "Telegram " + method + " failed: " + description, null);
                 }
 
                 com.fasterxml.jackson.databind.JsonNode result = json.path("result");
@@ -816,7 +992,7 @@ public class ShareController {
         return dto;
     }
 
-    private ResponseEntity<?> doFinalize(Map<String, Object> body, String uploadScope) {
+    private ResponseEntity<?> doFinalize(Map<String, Object> body, String uploadScope, String fallbackScope) {
         try {
             Object rawPartsValue = body.get("parts");
             if (!(rawPartsValue instanceof List<?> rawParts) || rawParts.isEmpty()) {
@@ -832,6 +1008,14 @@ public class ShareController {
             }
             long size = sizeValue.longValue();
             String folderId = (String) body.get("folder_id");
+            if ("null".equals(folderId) || "root".equals(folderId) || (folderId != null && folderId.isBlank())) {
+                folderId = null;
+            }
+            String uploadId = body.get("uploadId") instanceof String s ? s : null;
+            String sha256 = body.get("sha256") instanceof String s && !s.isBlank()
+                    ? s.trim().toLowerCase(Locale.ROOT) : null;
+            String originalPath = body.get("original_path") instanceof String s && !s.isBlank()
+                    ? s.trim() : null;
             boolean allowDuplicate = Boolean.TRUE.equals(body.get("allow_duplicate"));
 
             List<UploadReceiptService.ReceiptClaims> claims = new ArrayList<>();
@@ -841,6 +1025,9 @@ public class ShareController {
                 UploadReceiptService.ReceiptClaims verified = null;
                 if (rawPart instanceof Map<?, ?> part && part.get("receipt") instanceof String receipt) {
                     verified = uploadReceipts.verify(receipt, uploadScope);
+                    if (verified == null && fallbackScope != null) {
+                        verified = uploadReceipts.verify(receipt, fallbackScope);
+                    }
                 }
                 if (verified == null) invalidParts.add(i);
                 else claims.add(verified);
@@ -873,10 +1060,13 @@ public class ShareController {
 
             // Duplicate check
             if (!allowDuplicate) {
-                boolean folderIsNull = folderId == null || folderId.equals("null");
-                FileRow duplicate = filesDb.findDuplicateFile(filename, size, folderIsNull ? null : folderId, folderIsNull);
+                boolean folderIsNull = folderId == null;
+                FileRow duplicate = filesDb.findDuplicateFile(filename, size, folderId, folderIsNull);
                 if (duplicate != null) {
                     if (fileParts.equals(duplicate.getParts())) {
+                        if (uploadSessions != null && uploadId != null) {
+                            uploadSessions.markCompleted(uploadId, uploadScope, duplicate.getId());
+                        }
                         return ResponseEntity.ok(Map.of("file", duplicate));
                     }
                     return ResponseEntity.status(409).body(Map.of(
@@ -884,6 +1074,22 @@ public class ShareController {
                             "message", "A file named \"" + filename + "\" (" + size + " bytes) already exists",
                             "existingFile", duplicate
                     ));
+                }
+                if (sha256 != null) {
+                    FileRow shaDup = filesDb.findDuplicateBySha256(sha256, folderId, folderIsNull);
+                    if (shaDup != null) {
+                        if (fileParts.equals(shaDup.getParts())) {
+                            if (uploadSessions != null && uploadId != null) {
+                                uploadSessions.markCompleted(uploadId, uploadScope, shaDup.getId());
+                            }
+                            return ResponseEntity.ok(Map.of("file", shaDup));
+                        }
+                        return ResponseEntity.status(409).body(Map.of(
+                                "error", "DUPLICATE_FILE",
+                                "message", "An identical file (matching SHA-256) already exists in this folder as \"" + shaDup.getFilename() + "\"",
+                                "existingFile", shaDup
+                        ));
+                    }
                 }
             }
 
@@ -895,9 +1101,19 @@ public class ShareController {
             row.put("parts", fileParts);
             row.put("tags", List.of());
             row.put("thumb_file_id", claims.get(0).thumbFileId());
-            row.put("folder_id", (folderId == null || "null".equals(folderId)) ? null : folderId);
+            row.put("folder_id", folderId);
+            if (sha256 != null) row.put("sha256", sha256);
+            if (originalPath != null) row.put("original_path", originalPath);
 
             FileRow file = filesDb.insertFile(row);
+            if (file == null || !Objects.equals(folderId, file.getFolderId())) {
+                return ResponseEntity.status(500).body(Map.of(
+                        "error", "FOLDER_VERIFICATION_FAILED",
+                        "message", "Saved file folder could not be verified"));
+            }
+            if (uploadSessions != null && uploadId != null) {
+                uploadSessions.markCompleted(uploadId, uploadScope, file.getId());
+            }
             return ResponseEntity.ok(Map.of("file", file));
         } catch (Exception e) {
             log.error("doFinalize error", e);

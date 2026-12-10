@@ -1,9 +1,11 @@
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRef, useState, useEffect } from "react";
-import { Lock } from "lucide-react";
+import { Lock, PauseCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useUploadManager } from "@/contexts/UploadContext";
+import { formatGB } from "@/lib/format";
 
 export function Unlock() {
   const nav = useNavigate();
@@ -11,6 +13,13 @@ export function Unlock() {
   const passcodeRef = useRef(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const { uploads, notifyVaultUnlocked } = useUploadManager();
+
+  const pausedUploads = uploads.filter((u) => u.status === "vault_locked");
+  const pausedConfirmedBytes = pausedUploads.reduce(
+    (sum, u) => sum + (u.checkpoint?.confirmedBytes || 0),
+    0,
+  );
 
   useEffect(() => {
     document.title = "Unlock | Telegram File Vault";
@@ -38,6 +47,7 @@ export function Unlock() {
         return;
       }
       await qc.invalidateQueries({ queryKey: ["unlock-status"] });
+      notifyVaultUnlocked();
       nav("/");
     } catch {
       setError("Failed to communicate with server");
@@ -61,6 +71,19 @@ export function Unlock() {
             <p className="text-xs text-muted-foreground">Enter passcode to unlock</p>
           </div>
         </div>
+        {pausedUploads.length > 0 && (
+          <div className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200 flex items-start gap-2">
+            <PauseCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
+            <div>
+              <p className="font-medium text-amber-300">
+                {pausedUploads.length} upload{pausedUploads.length !== 1 ? "s" : ""} paused
+              </p>
+              <p className="text-muted-foreground mt-0.5">
+                {formatGB(pausedConfirmedBytes)} confirmed. Unlock to resume from the last confirmed part.
+              </p>
+            </div>
+          </div>
+        )}
         <Input
           ref={passcodeRef}
           type="password"
@@ -71,7 +94,7 @@ export function Unlock() {
         />
         {error && <p className="mb-3 text-sm text-destructive">{error}</p>}
         <Button type="submit" disabled={loading} className="w-full">
-          {loading ? "Unlocking…" : "Unlock"}
+          {loading ? "Unlocking…" : pausedUploads.length > 0 ? "Unlock & Resume" : "Unlock"}
         </Button>
       </form>
     </div>

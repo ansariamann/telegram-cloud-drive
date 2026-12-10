@@ -64,6 +64,52 @@ public class FoldersDbService {
         return rows;
     }
 
+    public List<FolderRow> listAllFolders() throws IOException, InterruptedException {
+        List<FolderRow> all = new ArrayList<>();
+        int offset = 0;
+        final int pageSize = 1000;
+        while (true) {
+            HttpRequest request = baseRequest("folders?select=*&order=name.asc&limit=" + pageSize + "&offset=" + offset)
+                    .GET().build();
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() >= 400) {
+                throw new IOException("Supabase listAllFolders error: " + response.statusCode());
+            }
+            List<FolderRow> page = parseFolderRows(response.body());
+            all.addAll(page);
+            if (page.size() < pageSize) break;
+            offset += pageSize;
+        }
+        return all;
+    }
+
+    public Map<String, String> buildFolderPathMap() throws IOException, InterruptedException {
+        List<FolderRow> allFolders = listAllFolders();
+        Map<String, FolderRow> byId = new java.util.HashMap<>();
+        for (FolderRow f : allFolders) {
+            if (f.getId() != null) byId.put(f.getId(), f);
+        }
+        Map<String, String> pathCache = new java.util.HashMap<>();
+        for (FolderRow f : allFolders) {
+            resolveFolderPath(f.getId(), byId, pathCache, new java.util.HashSet<>());
+        }
+        return pathCache;
+    }
+
+    private String resolveFolderPath(String folderId, Map<String, FolderRow> byId,
+                                     Map<String, String> cache, java.util.Set<String> visiting) {
+        if (folderId == null) return "/";
+        if (cache.containsKey(folderId)) return cache.get(folderId);
+        if (!visiting.add(folderId)) return "/";
+        FolderRow row = byId.get(folderId);
+        if (row == null) return "/";
+        String parentPath = row.getParentId() == null ? "" : resolveFolderPath(row.getParentId(), byId, cache, visiting);
+        if ("/".equals(parentPath)) parentPath = "";
+        String full = parentPath + "/" + row.getName();
+        cache.put(folderId, full);
+        return full;
+    }
+
     public List<FolderRow> listFolders(String parentId, boolean parentIsNull)
             throws IOException, InterruptedException {
 

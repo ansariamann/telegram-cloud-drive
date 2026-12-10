@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { X, Download, Pencil, Trash2, Loader2, Check, FolderInput } from "lucide-react";
-import { inlineMediaKind, formatBytes } from "@/lib/format";
+import { inlineMediaKind, formatBytes, formatExactSize } from "@/lib/format";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { FolderPicker } from "@/components/FolderPicker";
@@ -162,7 +162,13 @@ export function FilePreview({ fileId, onClose }) {
               </div>
 
               <dl className="space-y-3 text-xs">
-                <Row label="Size" value={formatBytes(Number(file.size_bytes))} />
+                <Row label="Exact Size" value={formatExactSize(file.size_bytes)} />
+                <Row label="Full Path" value={file.full_path || (folderPath === "Root" ? `/${file.filename}` : `/${folderPath.replace(/\s*\/\s*/g, "/")}/${file.filename}`)} mono />
+                {file.original_path && (
+                  <Row label="Original Path" value={file.original_path} mono />
+                )}
+                <Row label="SHA-256" value={file.sha256 || "Not recorded"} mono />
+                <Row label="Restore Status" value={file.restore_status || (file.sha256 ? "Verified" : "Ready")} />
                 <Row label="MIME" value={file.mime} mono />
                 <Row label="Added" value={new Date(file.created_at).toLocaleString()} />
                 <Row label="Parts" value={String(file.parts?.length ?? 1)} />

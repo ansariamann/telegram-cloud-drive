@@ -1,26 +1,42 @@
-import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { Routes, Route, Navigate } from 'react-router-dom';
 import { useEffect, useState } from 'react';
 import { Toaster } from './components/ui/sonner';
 import { FileManager } from './components/FileManager';
 import { Unlock } from './routes/Unlock';
 import { Settings } from './routes/Settings';
 import { ShareTokenPage } from './routes/ShareToken';
+import { UploadProvider, useUploadManager } from './contexts/UploadContext';
 
 function AuthGuard({ children }) {
   const [status, setStatus] = useState('loading'); // 'loading' | 'locked' | 'unlocked'
-  const navigate = useNavigate();
+  const { vaultLocked, notifyVaultUnlocked, syncIncompleteServerSessions } = useUploadManager();
 
   useEffect(() => {
+    if (vaultLocked) {
+      setStatus('locked');
+      return;
+    }
+    let cancelled = false;
     fetch('/api/status').then(res => {
       if (res.ok) {
-        // Try a protected endpoint to check auth
         fetch('/api/files?limit=0', { credentials: 'include' }).then(r => {
-          if (r.status === 401) setStatus('locked');
-          else setStatus('unlocked');
-        }).catch(() => setStatus('locked'));
+          if (cancelled) return;
+          if (r.status === 401) {
+            setStatus('locked');
+          } else {
+            setStatus('unlocked');
+            notifyVaultUnlocked();
+            syncIncompleteServerSessions();
+          }
+        }).catch(() => {
+          if (!cancelled) setStatus('locked');
+        });
       }
-    }).catch(() => setStatus('locked'));
-  }, []);
+    }).catch(() => {
+      if (!cancelled) setStatus('locked');
+    });
+    return () => { cancelled = true; };
+  }, [vaultLocked, notifyVaultUnlocked, syncIncompleteServerSessions]);
 
   if (status === 'loading') {
     return (
@@ -37,7 +53,7 @@ function AuthGuard({ children }) {
 
 export default function App() {
   return (
-    <>
+    <UploadProvider>
       <Routes>
         <Route path="/unlock" element={<Unlock />} />
         <Route path="/share/:token" element={<ShareTokenPage />} />
@@ -49,7 +65,7 @@ export default function App() {
         <Route path="*" element={<NotFound />} />
       </Routes>
       <Toaster />
-    </>
+    </UploadProvider>
   );
 }
 
